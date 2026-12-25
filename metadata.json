@@ -1,0 +1,6 @@
+{
+  "name": "VeloStudio Pro",
+  "description": "Installable desktop road cycling telemetry video studio for syncing Garmin FIT & Strava GPX rides with 25 HUD styles, colored maps, moving rider trackers, and Premiere-style multi-track editing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

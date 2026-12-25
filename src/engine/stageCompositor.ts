@@ -1,0 +1,732 @@
+import { COLOR_LOOK_OPTIONS } from '../data/hudCatalog';
+import { computeTimelinePlacements } from './telemetryParser';
+import type { VideoClip } from '../types/studio';
+
+const demoImageCache = new Map<string, HTMLImageElement>();
+
+export function getDemoImage(url: string, onLoad?: () => void): HTMLImageElement | null {
+  let img = demoImageCache.get(url);
+  if (!img) {
+    img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (onLoad) onLoad();
+    };
+    img.src = url;
+    demoImageCache.set(url, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+function drawCoverSource(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLImageElement | HTMLVideoElement,
+  srcW: number,
+  srcH: number,
+  canvasW: number,
+  canvasH: number,
+  zoom: number,
+  offsetX: number,
+  offsetY: number
+) {
+  const scale = Math.max(canvasW / srcW, canvasH / srcH) * zoom;
+  const dw = srcW * scale;
+  const dh = srcH * scale;
+  const dx = (canvasW - dw) / 2 + offsetX;
+  const dy = (canvasH - dh) / 2 + offsetY;
+  ctx.drawImage(source, dx, dy, dw, dh);
+}
+
+function drawSingleClip(
+  ctx: CanvasRenderingContext2D,
+  clip: VideoClip,
+  localSourceSec: number,
+  width: number,
+  height: number,
+  videoElements: Map<string, HTMLVideoElement>,
+  onAssetLoad?: () => void
+) {
+  const look = COLOR_LOOK_OPTIONS.find((c) => c.id === clip.colorLook) ?? COLOR_LOOK_OPTIONS[0];
+  const s4k = Math.min(width, height) / 720;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  if (look.cssFilter !== 'none') {
+    ctx.filter = look.cssFilter;
+  }
+
+  // Handlebar buzz micro-vibration vs stabilized smooth glide (scaled cleanly for 4K)
+  const vibAmp = (clip.stabilize ? 0.6 : 4.2) * s4k;
+  const shakeX = Math.sin(localSourceSec * 29.3) * vibAmp + Math.cos(localSourceSec * 17.1) * (vibAmp * 0.45);
+  const shakeY = Math.cos(localSourceSec * 33.7) * vibAmp;
+  const stabZoom = clip.stabilize ? 1.07 : 1.03;
+
+  if (clip.sourceType === 'file' && clip.videoUrl) {
+    const vid = videoElements.get(clip.id);
+    if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+      drawCoverSource(
+        ctx,
+        vid,
+        vid.videoWidth,
+        vid.videoHeight,
+        width,
+        height,
+        stabZoom,
+        shakeX,
+        shakeY
+      );
+      ctx.restore();
+      return;
+    }
+
+    // Video is still decoding or being transcoded to H.264 — render crisp studio loading card
+    ctx.filter = 'none';
+    const bg = ctx.createLinearGradient(0, 0, width, height);
+    bg.addColorStop(0, '#0B1018');
+    bg.addColorStop(1, '#121A26');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.86)';
+    ctx.font = `700 ${Math.round(16 * s4k)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`Preparing video: ${clip.name}`, width / 2, height / 2 - 12 * s4k);
+    ctx.fillStyle = 'rgba(148,163,184,0.85)';
+    ctx.font = `500 ${Math.round(11.5 * s4k)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillText(
+      'Optimizing codec for 4K preview playback… (or click Fix Format on the clip)',
+      width / 2,
+      height / 2 + 14 * s4k
+    );
+    ctx.restore();
+    return;
+  }
+
+  // Demo cinematic cycling footage synthesis (smooth forward road motion + lean)
+  if (clip.demoImageUrl) {
+    const img = getDemoImage(clip.demoImageUrl, onAssetLoad);
+    if (img) {
+      const span = Math.max(1, clip.trimEndSec - clip.trimStartSec);
+      const prog = Math.max(0, Math.min(1, (localSourceSec - clip.trimStartSec) / span));
+      // Subtle organic forward cycling push + corner lean
+      const motionZoom = stabZoom + prog * 0.11 + Math.sin(localSourceSec * 1.4) * 0.008;
+      const panX = Math.sin(prog * Math.PI * 1.5) * 18 * s4k + shakeX;
+      const panY = Math.cos(prog * Math.PI) * 7 * s4k + shakeY;
+
+      drawCoverSource(
+        ctx,
+        img,
+        img.naturalWidth,
+        img.naturalHeight,
+        width,
+        height,
+        motionZoom,
+        panX,
+        panY
+      );
+
+      // Subtle cinematic vignette for readability
+      const vig = ctx.createRadialGradient(
+        width / 2,
+        height / 2,
+        Math.min(width, height) * 0.34,
+        width / 2,
+        height / 2,
+        Math.max(width, height) * 0.8
+      );
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(0,0,0,0.32)');
+      ctx.filter = 'none';
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+      return;
+    }
+  }
+
+  // Clean dark fallback while asset initializes
+  ctx.filter = 'none';
+  ctx.fillStyle = '#0D1016';
+  ctx.fillRect(0, 0, width, height);
+  ctx.restore();
+}
+
+export interface RenderVideoParams {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  timelineSec: number;
+  clips: VideoClip[];
+  v1Visible: boolean;
+  videoElements: Map<string, HTMLVideoElement>;
+  chromaKeyMode?: boolean;
+  transparentMode?: boolean;
+  onAssetLoad?: () => void;
+}
+
+function applyTransitionEasing(t: number, easing: VideoClip['transitionEasing']): number {
+  const x = Math.max(0, Math.min(1, t));
+  if (easing === 'linear') return x;
+  if (easing === 'snappy') {
+    // Quintic fast-middle whip curve
+    return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) / 2;
+  }
+  if (easing === 'bounce') {
+    // Slight athletic spring overshoot on landing
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }
+  // Default 'smooth' cubic ease-in-out
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+export function renderVideoTrack({
+  ctx,
+  width,
+  height,
+  timelineSec,
+  clips,
+  v1Visible,
+  videoElements,
+  chromaKeyMode = false,
+  transparentMode = false,
+  onAssetLoad,
+}: RenderVideoParams) {
+  if (transparentMode) {
+    ctx.clearRect(0, 0, width, height);
+    return;
+  }
+
+  if (chromaKeyMode) {
+    ctx.fillStyle = '#00FF00';
+    ctx.fillRect(0, 0, width, height);
+    return;
+  }
+
+  ctx.fillStyle = '#090B0E';
+  ctx.fillRect(0, 0, width, height);
+
+  if (!v1Visible || clips.length === 0) return;
+
+  const { placements } = computeTimelinePlacements(clips);
+
+  // Check if timelineSec falls inside ANY cut transition window (supporting center/start/end alignment!)
+  let activeTransition: {
+    fromPlacement: (typeof placements)[number];
+    toPlacement: (typeof placements)[number];
+    rawT: number;
+  } | null = null;
+
+  for (let i = 0; i < placements.length - 1; i++) {
+    const curP = placements[i];
+    const nextP = placements[i + 1];
+    if (curP.clip.transitionOut === 'cut' || curP.clip.transitionDurationSec <= 0) continue;
+
+    const maxSafeDur = Math.min(
+      curP.timelineDurationSec * 0.75,
+      nextP.timelineDurationSec * 0.75
+    );
+    const dur = Math.min(curP.clip.transitionDurationSec, maxSafeDur);
+    if (dur <= 0.02) continue;
+
+    const cutSec = curP.timelineEndSec;
+    const align = curP.clip.transitionAlignment ?? 'center';
+    const winStart =
+      align === 'start' ? cutSec : align === 'end' ? cutSec - dur : cutSec - dur / 2;
+    const winEnd = winStart + dur;
+
+    if (timelineSec >= winStart && timelineSec <= winEnd) {
+      activeTransition = {
+        fromPlacement: curP,
+        toPlacement: nextP,
+        rawT: Math.max(0, Math.min(1, (timelineSec - winStart) / dur)),
+      };
+      break;
+    }
+  }
+
+  if (!activeTransition) {
+    let activeIdx = placements.findIndex(
+      (p) => timelineSec >= p.timelineStartSec && timelineSec < p.timelineEndSec
+    );
+    if (activeIdx === -1) activeIdx = placements.length - 1;
+    const cur = placements[activeIdx];
+    const localSrcSec =
+      cur.clip.trimStartSec + (timelineSec - cur.timelineStartSec) * cur.clip.speedMultiplier;
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    return;
+  }
+
+  const { fromPlacement: cur, toPlacement: next, rawT } = activeTransition;
+  const tr = cur.clip.transitionOut;
+  const intensity = Math.max(0.3, Math.min(1.5, cur.clip.transitionIntensity ?? 1.0));
+  const eased = applyTransitionEasing(rawT, cur.clip.transitionEasing ?? 'smooth');
+  const clampedEased = Math.max(0, Math.min(1, eased));
+
+  const localSrcSec = Math.min(
+    cur.clip.trimEndSec,
+    Math.max(
+      cur.clip.trimStartSec,
+      cur.clip.trimStartSec + (timelineSec - cur.timelineStartSec) * cur.clip.speedMultiplier
+    )
+  );
+  const nextSrcSec = Math.min(
+    next.clip.trimEndSec,
+    Math.max(
+      next.clip.trimStartSec,
+      next.clip.trimStartSec + Math.max(0, timelineSec - next.timelineStartSec) * next.clip.speedMultiplier
+    )
+  );
+
+  // Bell curve peak 0 -> 1 -> 0 at cut midpoint
+  const midPeak = Math.sin(rawT * Math.PI);
+  const s4k = Math.min(width, height) / 720;
+
+  if (tr === 'crossfade') {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.save();
+    ctx.globalAlpha = clampedEased;
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'whip-pan-left' || tr === 'whip-pan-right') {
+    const dir = tr === 'whip-pan-left' ? -1 : 1;
+    const blurPx = Math.round(midPeak * 10 * intensity * s4k);
+    const stretchX = 1 + midPeak * 0.16 * intensity;
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.translate(width / 2 + dir * eased * width, height / 2);
+    ctx.scale(stretchX, 1);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.translate(width / 2 + dir * (eased - 1) * width, height / 2);
+    ctx.scale(stretchX, 1);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    // High-DPI kinetic aero speed streaks at whip peak
+    if (midPeak > 0.18) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < 8; i++) {
+        const y = ((i + 0.4) / 8) * height;
+        const g = ctx.createLinearGradient(0, y, width, y);
+        g.addColorStop(0, 'rgba(255,255,255,0)');
+        g.addColorStop(0.5, `rgba(255,255,255,${(midPeak * 0.28 * intensity).toFixed(2)})`);
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, y, width, Math.max(1.5, 2.2 * s4k));
+      }
+      ctx.restore();
+    }
+  } else if (tr === 'speed-zoom-in') {
+    const blurPx = Math.round(midPeak * 6 * intensity * s4k);
+    const outScale = 1 + eased * 0.62 * intensity;
+    const inScale = Math.max(0.58, 0.74 + eased * 0.26);
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.globalAlpha = 1 - clampedEased;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(outScale, outScale);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.globalAlpha = clampedEased;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(inScale, inScale);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'speed-zoom-out') {
+    const blurPx = Math.round(midPeak * 5.5 * intensity * s4k);
+    const outScale = Math.max(0.58, 1 - eased * 0.34 * intensity);
+    const inScale = 1.52 - eased * 0.52 * intensity;
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.globalAlpha = 1 - clampedEased;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(outScale, outScale);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+    ctx.globalAlpha = clampedEased;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(Math.max(1, inScale), Math.max(1, inScale));
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'spin-whirl') {
+    const maxAngle = 0.28 * intensity; // radians (~16 deg lean)
+    const scaleBoost = 1 + midPeak * 0.28 * intensity;
+    const blurPx = Math.round(midPeak * 5 * intensity * s4k);
+
+    if (rawT < 0.5) {
+      const p = rawT * 2;
+      ctx.save();
+      if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate(p * maxAngle);
+      ctx.scale(scaleBoost, scaleBoost);
+      ctx.translate(-width / 2, -height / 2);
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      ctx.restore();
+    } else {
+      const p = (rawT - 0.5) * 2;
+      ctx.save();
+      if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate(-(1 - p) * maxAngle);
+      ctx.scale(scaleBoost, scaleBoost);
+      ctx.translate(-width / 2, -height / 2);
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      ctx.restore();
+    }
+  } else if (tr === 'directional-push-up') {
+    ctx.save();
+    ctx.translate(0, -eased * height);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(0, (1 - eased) * height);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'film-burn') {
+    // Organic warm amber/copper road-film light leak burn across the cut
+    if (rawT < 0.5) {
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    } else {
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const cx = width * (0.2 + eased * 0.65);
+    const cy = height * (0.35 + Math.sin(rawT * Math.PI) * 0.25);
+    const r = Math.max(width, height) * (0.55 + midPeak * 0.55 * intensity);
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    grad.addColorStop(0, `rgba(255, 232, 168, ${Math.min(1, midPeak * 1.1 * intensity)})`);
+    grad.addColorStop(0.38, `rgba(249, 115, 22, ${Math.min(0.95, midPeak * 0.85 * intensity)})`);
+    grad.addColorStop(0.72, `rgba(185, 28, 28, ${Math.min(0.7, midPeak * 0.5 * intensity)})`);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  } else if (tr === 'sun-flare') {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.save();
+    ctx.globalAlpha = clampedEased;
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    // Sweeping horizontal anamorphic lens flare streak
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const flareX = width * (0.1 + eased * 0.8);
+    const flareY = height * 0.42;
+    const streakH = Math.max(24, height * 0.14 * midPeak * intensity);
+    const hGrad = ctx.createLinearGradient(0, flareY, width, flareY);
+    hGrad.addColorStop(0, 'rgba(255,180,90,0)');
+    hGrad.addColorStop(Math.max(0.05, Math.min(0.95, flareX / width)), `rgba(255,244,214,${Math.min(1, midPeak * 0.95 * intensity)})`);
+    hGrad.addColorStop(1, 'rgba(255,140,60,0)');
+    ctx.fillStyle = hGrad;
+    ctx.fillRect(0, flareY - streakH / 2, width, streakH);
+
+    const orb = ctx.createRadialGradient(flareX, flareY, 0, flareX, flareY, width * 0.35 * intensity);
+    orb.addColorStop(0, `rgba(255,255,255,${Math.min(1, midPeak * 0.95 * intensity)})`);
+    orb.addColorStop(0.35, `rgba(251,191,36,${Math.min(0.8, midPeak * 0.65 * intensity)})`);
+    orb.addColorStop(1, 'rgba(251,191,36,0)');
+    ctx.fillStyle = orb;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  } else if (tr === 'flash-shutter') {
+    const bright = 1 + midPeak * 2.2 * intensity;
+    ctx.save();
+    ctx.filter = `brightness(${bright.toFixed(2)})`;
+    if (rawT < 0.5) {
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    } else {
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    }
+    ctx.restore();
+    ctx.save();
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(0.92, Math.pow(midPeak, 1.5) * 0.85 * intensity)})`;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  } else if (tr === 'luma-fade') {
+    // Editorial exposure-lift dissolve
+    ctx.save();
+    ctx.filter = `contrast(${(1 + midPeak * 0.35 * intensity).toFixed(2)}) brightness(${(1 + midPeak * 0.3 * intensity).toFixed(2)})`;
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.globalAlpha = clampedEased;
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'dip-black' || tr === 'dip-white') {
+    const dipColor = tr === 'dip-black' ? '#000000' : '#FFFFFF';
+    if (rawT < 0.5) {
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      ctx.fillStyle = dipColor;
+      ctx.globalAlpha = Math.min(1, rawT * 2);
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalAlpha = 1;
+    } else {
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      ctx.fillStyle = dipColor;
+      ctx.globalAlpha = Math.min(1, (1 - rawT) * 2);
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalAlpha = 1;
+    }
+  } else if (tr === 'diagonal-slash') {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    const slant = width * 0.24 * intensity;
+    const edgeX = (width + slant) * (1 - clampedEased);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(edgeX, 0);
+    ctx.lineTo(width + slant, 0);
+    ctx.lineTo(width + slant, height);
+    ctx.lineTo(edgeX - slant, height);
+    ctx.closePath();
+    ctx.clip();
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    // Crisp 4K WorldTour TV dual-tone slash accent line
+    ctx.save();
+    ctx.shadowColor = 'rgba(229,115,27,0.75)';
+    ctx.shadowBlur = 12 * s4k;
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = Math.max(2.5 * s4k, width * 0.0032 * intensity);
+    ctx.beginPath();
+    ctx.moveTo(edgeX, 0);
+    ctx.lineTo(edgeX - slant, height);
+    ctx.stroke();
+    ctx.restore();
+  } else if (tr === 'split-doors') {
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    const halfOffset = (width / 2) * clampedEased;
+
+    // Left door (outgoing)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, Math.max(0, width / 2 - halfOffset), height);
+    ctx.clip();
+    ctx.translate(-halfOffset, 0);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    // Right door (outgoing)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(width / 2 + halfOffset, 0, Math.max(0, width / 2 - halfOffset), height);
+    ctx.clip();
+    ctx.translate(halfOffset, 0);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'iris-circle') {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    const maxR = Math.hypot(width / 2, height / 2) * 1.04;
+    const radius = Math.max(1, maxR * clampedEased);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(width / 2, height / 2, radius, 0, Math.PI * 2);
+    ctx.clip();
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+    ctx.lineWidth = Math.max(2 * s4k, 2.8 * intensity * s4k);
+    ctx.beginPath();
+    ctx.arc(width / 2, height / 2, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (tr === 'slide-left' || tr === 'slide-right') {
+    const dir = tr === 'slide-left' ? -1 : 1;
+    ctx.save();
+    ctx.translate(dir * eased * width, 0);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(dir * (eased - 1) * width, 0);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else if (tr === 'wipe-left') {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    const splitX = width * (1 - clampedEased);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(splitX, 0, width - splitX, height);
+    ctx.clip();
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255,255,255,0.8)';
+    ctx.fillRect(splitX - s4k, 0, Math.max(2, 2.4 * s4k), height);
+  } else if (tr === 'zoom-dissolve') {
+    ctx.save();
+    const s = 1 + clampedEased * 0.16 * intensity;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(s, s);
+    ctx.translate(-width / 2, -height / 2);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = clampedEased;
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    ctx.restore();
+  } else {
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+  }
+}
+
+export interface RenderRearCamPipParams {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  timelineSec: number;
+  rearCam?: import('../types/studio').RearCamPipConfig;
+  rearVideoEl?: HTMLVideoElement | null;
+  chromaKeyMode?: boolean;
+  transparentMode?: boolean;
+  onAssetLoad?: () => void;
+}
+
+export function renderRearCamPip({
+  ctx,
+  width,
+  height,
+  timelineSec,
+  rearCam,
+  rearVideoEl,
+  chromaKeyMode = false,
+  transparentMode = false,
+  onAssetLoad,
+}: RenderRearCamPipParams) {
+  if (!rearCam || !rearCam.enabled || chromaKeyMode || transparentMode) return;
+
+  const u = Math.min(width, height) / 720;
+  const pipW = Math.round(width * (rearCam.sizePct / 100));
+  const pipH = Math.round((pipW * 9) / 16);
+  const padX = Math.round(28 * u);
+  const padTop = Math.round(28 * u);
+  const padBot = Math.round(136 * u); // sits cleanly above lower-third HUDs
+
+  let x = width - padX - pipW;
+  let y = height - padBot - pipH;
+  if (rearCam.corner === 'top-left') {
+    x = padX;
+    y = padTop;
+  } else if (rearCam.corner === 'top-right') {
+    x = width - padX - pipW;
+    y = padTop;
+  } else if (rearCam.corner === 'bottom-left') {
+    x = padX;
+    y = height - padBot - pipH;
+  }
+
+  const radius = Math.round(10 * u);
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  // Drop shadow behind PiP frame
+  ctx.shadowColor = 'rgba(0,0,0,0.62)';
+  ctx.shadowBlur = 18 * u;
+  ctx.shadowOffsetY = 6 * u;
+  ctx.beginPath();
+  ctx.roundRect(x, y, pipW, pipH, radius);
+  ctx.fillStyle = '#0D1016';
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(x, y, pipW, pipH, radius);
+  ctx.clip();
+
+  if (rearCam.mirrorHorizontal) {
+    ctx.translate(x + pipW, y);
+    ctx.scale(-1, 1);
+  } else {
+    ctx.translate(x, y);
+  }
+
+  let drawn = false;
+  if (rearCam.sourceType === 'file' && rearVideoEl && rearVideoEl.readyState >= 2 && rearVideoEl.videoWidth > 0) {
+    drawCoverSource(
+      ctx,
+      rearVideoEl,
+      rearVideoEl.videoWidth,
+      rearVideoEl.videoHeight,
+      pipW,
+      pipH,
+      1.02,
+      0,
+      0
+    );
+    drawn = true;
+  } else if (rearCam.demoImageUrl) {
+    const img = getDemoImage(rearCam.demoImageUrl, onAssetLoad);
+    if (img) {
+      const swayX = Math.sin(timelineSec * 1.8) * 10 * u;
+      const swayY = Math.cos(timelineSec * 1.1) * 4 * u;
+      drawCoverSource(
+        ctx,
+        img,
+        img.naturalWidth,
+        img.naturalHeight,
+        pipW,
+        pipH,
+        1.14,
+        swayX,
+        swayY
+      );
+      drawn = true;
+    }
+  }
+
+  if (!drawn) {
+    ctx.fillStyle = '#111620';
+    ctx.fillRect(0, 0, pipW, pipH);
+  }
+  ctx.restore();
+
+  // Crisp PiP border
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(x, y, pipW, pipH, radius);
+  ctx.strokeStyle = 'rgba(255,255,255,0.34)';
+  ctx.lineWidth = Math.max(1.4, 1.5 * u);
+  ctx.stroke();
+
+  // Subtle corner label strip
+  const tagH = Math.round(18 * u);
+  ctx.fillStyle = 'rgba(13, 16, 22, 0.84)';
+  ctx.beginPath();
+  ctx.roundRect(x + 8 * u, y + 7 * u, Math.round(78 * u), tagH, 4 * u);
+  ctx.fill();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${Math.round(8.5 * u)}px "JetBrains Mono", monospace`;
+  ctx.fillText('REAR CAM', x + 14 * u, y + 7 * u + tagH / 2 + 0.5);
+  ctx.restore();
+}
+

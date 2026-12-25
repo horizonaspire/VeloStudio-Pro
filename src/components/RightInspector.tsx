@@ -1,0 +1,2224 @@
+import React, { useRef } from 'react';
+import {
+  ClipboardPaste,
+  Copy,
+  Crosshair,
+  Eye,
+  EyeOff,
+  Film,
+  Flag,
+  MapPin,
+  Plus,
+  RotateCcw,
+  Sliders,
+  Sparkles,
+  Trash2,
+  Trophy,
+  Type,
+  Upload,
+  Volume2,
+  Wind,
+  Clock,
+  Mountain,
+  Play,
+  Wand2,
+  Zap,
+} from 'lucide-react';
+import {
+  COLOR_LOOK_OPTIONS,
+  HUD_STYLES,
+  TRANSITION_OPTIONS,
+} from '../data/hudCatalog';
+import type {
+  AudioConfig,
+  ColorLook,
+  CustomHudStyleDefinition,
+  HudConfig,
+  HudFadeRange,
+  MostValuableRiderConfig,
+  OutroCardConfig,
+  RiderTracker,
+  RideTelemetry,
+  SegmentZone,
+  StudioProject,
+  TextOverlay,
+  TransitionAlignment,
+  TransitionEasing,
+  TransitionType,
+  VideoClip,
+  WidgetKey,
+  WindNoiseLevel,
+} from '../types/studio';
+
+export type SelectionTarget =
+  | { kind: 'clip'; id: string }
+  | { kind: 'transition'; id: string }
+  | { kind: 'tracker'; id: string }
+  | { kind: 'text'; id: string }
+  | { kind: 'widget'; id: WidgetKey }
+  | { kind: 'mvr' }
+  | { kind: 'outro' }
+  | null;
+
+interface RightInspectorProps {
+  project: StudioProject;
+  ride: RideTelemetry;
+  activeCustomStyle: CustomHudStyleDefinition | null;
+  selection: SelectionTarget;
+  playheadSec: number;
+  onClearSelection: () => void;
+  onUpdateClip: (clipId: string, patch: Partial<VideoClip>) => void;
+  onDeleteClip: (clipId: string) => void;
+  hasCopiedClip: boolean;
+  onCopyClip: (clipId?: string) => void;
+  onPasteClip: () => void;
+  onUpdateTracker: (trackerId: string, patch: Partial<RiderTracker>) => void;
+  onAddOrUpdateTrackerKeyframe: (trackerId: string) => void;
+  onDeleteTracker: (trackerId: string) => void;
+  onUpdateText: (textId: string, patch: Partial<TextOverlay>) => void;
+  onDeleteText: (textId: string) => void;
+  onUpdateHud: (patch: Partial<HudConfig>) => void;
+  onResetWidgets: () => void;
+  onUpdateMvrCard: (patch: Partial<MostValuableRiderConfig>) => void;
+  onJumpToMvrCard: () => void;
+  onUpdateOutroCard: (patch: Partial<OutroCardConfig>) => void;
+  onJumpToOutroCard: () => void;
+  onUpdateSyncOffset: (ms: number) => void;
+  onAutoSyncByClock: () => void;
+  onSetDriftPin: (pinNumber: 1 | 2) => void;
+  onClearDriftPins: () => void;
+  onMarkLapAtPlayhead: () => void;
+  onClearCustomLaps: () => void;
+  onAddSegment: (kind: 'climb' | 'sprint') => void;
+  onUpdateSegment: (id: string, patch: Partial<SegmentZone>) => void;
+  onDeleteSegment: (id: string) => void;
+  onAddHudFadeRange: () => void;
+  onUpdateHudFadeRange: (id: string, patch: Partial<HudFadeRange>) => void;
+  onDeleteHudFadeRange: (id: string) => void;
+  audioLevel01: number;
+  onUpdateAudio: (patch: Partial<AudioConfig>) => void;
+  onPreviewTransitionCut: (clipId: string) => void;
+  onApplyTransitionToAll: (
+    transition: TransitionType,
+    durationSec?: number,
+    easing?: TransitionEasing,
+    intensity?: number,
+    alignment?: TransitionAlignment
+  ) => void;
+}
+
+const ACCENT_SWATCHES = [
+  '#2563EB',
+  '#EAB308',
+  '#EC4899',
+  '#F97316',
+  '#10B981',
+  '#38BDF8',
+  '#EF4444',
+  '#D4AF37',
+  '#FFFFFF',
+];
+
+const WIDGET_LABELS: { key: WidgetKey; label: string }[] = [
+  { key: 'speed', label: 'Primary Speed / HUD Block' },
+  { key: 'power', label: 'Power & Companion Tiles' },
+  { key: 'elevation', label: 'ClimbPro Elevation Profile' },
+  { key: 'map', label: 'Full-Color Route Map' },
+  { key: 'ghost', label: 'Ghost Rider PR Delta' },
+  { key: 'lap', label: 'Lap & Interval Split' },
+  { key: 'segment', label: 'Climb / Sprint Segment Banner' },
+  { key: 'proStrip', label: 'W/kg · Di2 · L/R · Temp Strip' },
+  { key: 'location', label: 'Current Location Pin' },
+  { key: 'leaderboard', label: 'Peloton Live Leaderboard' },
+  { key: 'sponsor', label: 'Sponsor Mid-Roll Popup' },
+  { key: 'poweredBy', label: 'Powered by FT Cycle Care' },
+];
+
+export const RightInspector: React.FC<RightInspectorProps> = ({
+  project,
+  ride,
+  activeCustomStyle,
+  selection,
+  playheadSec,
+  onClearSelection,
+  onUpdateClip,
+  onDeleteClip,
+  hasCopiedClip,
+  onCopyClip,
+  onPasteClip,
+  onUpdateTracker,
+  onAddOrUpdateTrackerKeyframe,
+  onDeleteTracker,
+  onUpdateText,
+  onDeleteText,
+  onUpdateHud,
+  onResetWidgets,
+  onUpdateMvrCard,
+  onJumpToMvrCard,
+  onUpdateOutroCard,
+  onJumpToOutroCard,
+  onUpdateSyncOffset,
+  onAutoSyncByClock,
+  onSetDriftPin,
+  onClearDriftPins,
+  onMarkLapAtPlayhead,
+  onClearCustomLaps,
+  onAddSegment,
+  onUpdateSegment,
+  onDeleteSegment,
+  onAddHudFadeRange,
+  onUpdateHudFadeRange,
+  onDeleteHudFadeRange,
+  audioLevel01,
+  onUpdateAudio,
+  onPreviewTransitionCut,
+  onApplyTransitionToAll,
+}) => {
+  const mvrPhotoInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedClip =
+    selection?.kind === 'clip'
+      ? project.clips.find((c) => c.id === selection.id) ?? null
+      : null;
+  const selectedTransitionClip =
+    selection?.kind === 'transition'
+      ? project.clips.find((c) => c.id === selection.id) ?? null
+      : null;
+  const selectedTransitionIdx = selectedTransitionClip
+    ? project.clips.findIndex((c) => c.id === selectedTransitionClip.id)
+    : -1;
+  const selectedTransitionNextClip =
+    selectedTransitionIdx >= 0 && selectedTransitionIdx < project.clips.length - 1
+      ? project.clips[selectedTransitionIdx + 1]
+      : null;
+  const selectedTracker =
+    selection?.kind === 'tracker'
+      ? project.riderTrackers.find((t) => t.id === selection.id) ?? null
+      : null;
+  const selectedText =
+    selection?.kind === 'text'
+      ? project.textOverlays.find((t) => t.id === selection.id) ?? null
+      : null;
+  const selectedWidgetKey = selection?.kind === 'widget' ? selection.id : null;
+  const isMvrSelected = selection?.kind === 'mvr';
+  const isOutroSelected = selection?.kind === 'outro';
+
+  const activeStyle =
+    HUD_STYLES.find((s) => s.id === project.hud.styleId) ?? HUD_STYLES[0];
+
+  const mvr = project.mvrCard ?? {
+    enabled: true,
+    clubLabel: 'VELONG COMMUNITY',
+    awardTitle: 'MOST VALUABLE RIDER',
+    riderName: 'M. ROSSI',
+    subtitle: 'VELONG COMMUNITY · ATTACK OF THE DAY',
+    photoDataUrl: null,
+    stat1Label: 'PEAK POWER',
+    stat1Value: '642 W',
+    stat2Label: 'TOP SPEED',
+    stat2Value: '68.4 km/h',
+    stat3Label: 'AVG EFFORT',
+    stat3Value: '4.18 W/kg',
+    durationSec: 4,
+    theme: 'velong' as const,
+    showSponsorPlate: true,
+    footerText: 'PRESENTED BY FT CYCLE CARE  ·  VELONG CLUB',
+  };
+
+  const outro = project.outroCard ?? {
+    enabled: project.hud.showOutroCard,
+    durationSec: 4,
+    kickerLabel: 'RIDE SUMMARY',
+    title: '',
+    subtitle: 'VELONG COMMUNITY · SUNDAY PELOTON',
+    theme: 'velong' as const,
+    showRouteMap: true,
+    showPoweredByBadge: true,
+    footerText: '',
+    stat1Label: 'DISTANCE',
+    stat1Value: '',
+    stat2Label: 'ELEVATION GAIN',
+    stat2Value: '',
+    stat3Label: 'AVG / MAX SPEED',
+    stat3Value: '',
+    stat4Label: 'AVG POWER',
+    stat4Value: '',
+  };
+
+  return (
+    <aside className="flex h-full w-[296px] shrink-0 flex-col border-l border-white/[0.08] bg-[#181B20] select-none">
+      <input
+        ref={mvrPhotoInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === 'string') {
+                onUpdateMvrCard({ photoDataUrl: reader.result, enabled: true });
+              }
+            };
+            reader.readAsDataURL(f);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Contextual Header */}
+      <div className="flex h-10 items-center justify-between border-b border-white/[0.08] px-3.5">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 truncate">
+          {selectedClip && (
+            <>
+              <Film className="h-3.5 w-3.5 text-[#3B82F6]" />
+              Clip Inspector
+            </>
+          )}
+          {selectedTransitionClip && (
+            <>
+              <Wand2 className="h-3.5 w-3.5 text-[#F59E0B]" />
+              Effect Controls · Transition
+            </>
+          )}
+          {selectedTracker && (
+            <>
+              <Crosshair className="h-3.5 w-3.5 text-[#F59E0B]" />
+              Rider Tracker
+            </>
+          )}
+          {selectedText && (
+            <>
+              <Type className="h-3.5 w-3.5 text-sky-400" />
+              Text Overlay
+            </>
+          )}
+          {isMvrSelected && (
+            <>
+              <Trophy className="h-3.5 w-3.5 text-[#F59E0B]" />
+              MVR Card Editor
+            </>
+          )}
+          {isOutroSelected && (
+            <>
+              <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+              Outro Card Editor
+            </>
+          )}
+          {!selectedClip &&
+            !selectedTransitionClip &&
+            !selectedTracker &&
+            !selectedText &&
+            !isMvrSelected &&
+            !isOutroSelected && (
+              <>
+                <Sliders className="h-3.5 w-3.5 text-[#3B82F6]" />
+                HUD &amp; Sync Inspector
+              </>
+            )}
+        </div>
+        {selection && (
+          <button
+            onClick={onClearSelection}
+            className="text-[11px] font-medium text-slate-400 hover:text-white"
+          >
+            HUD Global
+          </button>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
+        {/* ============== TRANSITION EFFECT CONTROLS (PREMIERE PRO STYLE) ============== */}
+        {selectedTransitionClip && (
+          <div className="space-y-4">
+            <div className="rounded-md border border-white/[0.08] bg-[#13161C] p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-100">
+                    Cut {selectedTransitionIdx + 1} Transition
+                  </div>
+                  <div className="truncate font-mono-tabular text-[10px] text-slate-400">
+                    {selectedTransitionClip.name.replace(/\.[^.]+$/, '')} →{' '}
+                    {selectedTransitionNextClip?.name.replace(/\.[^.]+$/, '') ?? 'End'}
+                  </div>
+                </div>
+                <button
+                  onClick={() => onPreviewTransitionCut(selectedTransitionClip.id)}
+                  className="flex shrink-0 items-center gap-1 rounded bg-[#2680EB] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D6FD1] transition-colors"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  Preview
+                </button>
+              </div>
+            </div>
+
+            {/* Transition Type */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-200">Transition Effect</label>
+              <select
+                value={selectedTransitionClip.transitionOut}
+                onChange={(e) => {
+                  const nextType = e.target.value as TransitionType;
+                  const meta = TRANSITION_OPTIONS.find((t) => t.id === nextType);
+                  onUpdateClip(selectedTransitionClip.id, {
+                    transitionOut: nextType,
+                    transitionDurationSec:
+                      nextType === 'cut'
+                        ? 0
+                        : selectedTransitionClip.transitionDurationSec > 0.1
+                        ? selectedTransitionClip.transitionDurationSec
+                        : meta?.defaultDurationSec ?? 0.6,
+                  });
+                }}
+                className="w-full rounded border border-white/12 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#2680EB] focus:outline-none"
+              >
+                <option value="cut">Hard Cut (Remove Transition)</option>
+                <optgroup label="Motion & Speed (Road Cycling)">
+                  {TRANSITION_OPTIONS.filter((t) => t.category === 'Motion & Speed').map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Light & Cinema">
+                  {TRANSITION_OPTIONS.filter((t) => t.category === 'Light & Cinema').map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Broadcast Wipes">
+                  {TRANSITION_OPTIONS.filter((t) => t.category === 'Broadcast Wipes').map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+
+            {selectedTransitionClip.transitionOut !== 'cut' && (
+              <>
+                {/* Duration + Quick Presets */}
+                <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-200">Duration</span>
+                    <span className="font-mono-tabular font-semibold text-[#3892F3]">
+                      {selectedTransitionClip.transitionDurationSec.toFixed(2)}s ·{' '}
+                      {Math.round(selectedTransitionClip.transitionDurationSec * 30)}f
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={2.5}
+                    step={0.05}
+                    value={selectedTransitionClip.transitionDurationSec}
+                    onChange={(e) =>
+                      onUpdateClip(selectedTransitionClip.id, {
+                        transitionDurationSec: parseFloat(e.target.value),
+                      })
+                    }
+                    className="studio-slider w-full"
+                  />
+                  <div className="grid grid-cols-4 gap-1">
+                    {[0.3, 0.55, 0.85, 1.4].map((d) => (
+                      <button
+                        key={d}
+                        onClick={() =>
+                          onUpdateClip(selectedTransitionClip.id, {
+                            transitionDurationSec: d,
+                          })
+                        }
+                        className={`rounded border py-1 font-mono-tabular text-[10px] font-medium ${
+                          Math.abs(selectedTransitionClip.transitionDurationSec - d) < 0.04
+                            ? 'border-[#2680EB] bg-[#2680EB] text-white'
+                            : 'border-white/10 bg-[#14171D] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        {d}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Easing Motion Curve */}
+                <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                  <span className="text-xs font-medium text-slate-200">Motion Curve (Easing)</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: 'smooth', label: 'Smooth Ease' },
+                        { id: 'snappy', label: 'Snappy Whip' },
+                        { id: 'linear', label: 'Linear' },
+                        { id: 'bounce', label: 'Spring Snap' },
+                      ] as { id: TransitionEasing; label: string }[]
+                    ).map((ease) => {
+                      const active =
+                        (selectedTransitionClip.transitionEasing ?? 'smooth') === ease.id;
+                      return (
+                        <button
+                          key={ease.id}
+                          onClick={() =>
+                            onUpdateClip(selectedTransitionClip.id, {
+                              transitionEasing: ease.id,
+                            })
+                          }
+                          className={`rounded border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#2680EB] bg-[#2680EB]/20 text-white'
+                              : 'border-white/10 bg-[#14171D] text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          {ease.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Effect Intensity / Punch */}
+                <div className="space-y-1.5 border-t border-white/[0.08] pt-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-200">Intensity / Motion Blur</span>
+                    <span className="font-mono-tabular text-slate-200">
+                      {Math.round((selectedTransitionClip.transitionIntensity ?? 1.0) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={1.5}
+                    step={0.05}
+                    value={selectedTransitionClip.transitionIntensity ?? 1.0}
+                    onChange={(e) =>
+                      onUpdateClip(selectedTransitionClip.id, {
+                        transitionIntensity: parseFloat(e.target.value),
+                      })
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                {/* Premiere Pro Cut Alignment */}
+                <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                  <span className="text-xs font-medium text-slate-200">Alignment</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'center', label: 'Center at Cut' },
+                        { id: 'start', label: 'Start at Cut' },
+                        { id: 'end', label: 'End at Cut' },
+                      ] as { id: TransitionAlignment; label: string }[]
+                    ).map((al) => {
+                      const active =
+                        (selectedTransitionClip.transitionAlignment ?? 'center') === al.id;
+                      return (
+                        <button
+                          key={al.id}
+                          onClick={() =>
+                            onUpdateClip(selectedTransitionClip.id, {
+                              transitionAlignment: al.id,
+                            })
+                          }
+                          className={`rounded border px-1.5 py-1.5 text-[10px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#2680EB] bg-[#2680EB]/20 text-white'
+                              : 'border-white/10 bg-[#14171D] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {al.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Actions */}
+                <div className="space-y-1.5 border-t border-white/[0.08] pt-3">
+                  <button
+                    onClick={() =>
+                      onApplyTransitionToAll(
+                        selectedTransitionClip.transitionOut,
+                        selectedTransitionClip.transitionDurationSec,
+                        selectedTransitionClip.transitionEasing,
+                        selectedTransitionClip.transitionIntensity,
+                        selectedTransitionClip.transitionAlignment
+                      )
+                    }
+                    className="w-full rounded border border-[#2680EB]/45 bg-[#2680EB]/15 py-1.5 text-xs font-semibold text-[#93C5FD] hover:bg-[#2680EB] hover:text-white transition-colors"
+                  >
+                    Apply Settings to All Cuts
+                  </button>
+                  <button
+                    onClick={() =>
+                      onUpdateClip(selectedTransitionClip.id, {
+                        transitionOut: 'cut',
+                        transitionDurationSec: 0,
+                      })
+                    }
+                    className="flex w-full items-center justify-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Remove Transition
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+        {/* ============== VIDEO CLIP INSPECTOR ============== */}
+        {selectedClip && (
+          <div className="space-y-4">
+            <div>
+              <div className="truncate text-xs font-semibold text-slate-100">
+                {selectedClip.name}
+              </div>
+              <div className="mt-0.5 font-mono-tabular text-[11px] text-slate-400">
+                Source {selectedClip.sourceDurationSec.toFixed(1)}s · Effective{' '}
+                {(
+                  (selectedClip.trimEndSec - selectedClip.trimStartSec) /
+                  selectedClip.speedMultiplier
+                ).toFixed(1)}
+                s
+              </div>
+              <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() => onCopyClip(selectedClip.id)}
+                  className="flex items-center justify-center gap-1.5 rounded border border-white/10 bg-[#14171D] px-2 py-1.5 text-[11px] font-medium text-slate-200 hover:border-[#3B82F6] hover:text-white transition-colors"
+                >
+                  <Copy className="h-3 w-3 text-[#60A5FA]" />
+                  Copy (Ctrl+C)
+                </button>
+                <button
+                  onClick={onPasteClip}
+                  disabled={!hasCopiedClip}
+                  className="flex items-center justify-center gap-1.5 rounded border border-[#2563EB]/45 bg-[#2563EB]/15 px-2 py-1.5 text-[11px] font-medium text-[#93C5FD] hover:bg-[#2563EB]/25 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ClipboardPaste className="h-3 w-3" />
+                  Paste (Ctrl+V)
+                </button>
+              </div>
+            </div>
+
+            {/* Telemetry-Synced Speed Ramping */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-200">Telemetry-Synced Speed Ramp</span>
+                <span className="font-mono-tabular font-semibold text-[#F59E0B]">
+                  {selectedClip.speedMultiplier.toFixed(2)}x
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {[0.5, 1, 2, 4, 8].map((sp) => (
+                  <button
+                    key={sp}
+                    onClick={() => onUpdateClip(selectedClip.id, { speedMultiplier: sp })}
+                    className={`rounded py-1 font-mono-tabular text-[11px] font-medium border ${
+                      Math.abs(selectedClip.speedMultiplier - sp) < 0.05
+                        ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                        : 'border-white/10 bg-[#14171D] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {sp}x
+                  </button>
+                ))}
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={8}
+                step={0.25}
+                value={selectedClip.speedMultiplier}
+                onChange={(e) =>
+                  onUpdateClip(selectedClip.id, {
+                    speedMultiplier: parseFloat(e.target.value),
+                  })
+                }
+                className="studio-slider w-full"
+              />
+              <p className="text-[10px] text-slate-500">
+                Speed, power, climb dot, and route map stay locked in real-time sync during slow-mo or timelapse.
+              </p>
+            </div>
+
+            {/* 5 Road Film Color Looks */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <span className="text-xs font-medium text-slate-200">Road Film Color Look</span>
+              <div className="space-y-1">
+                {COLOR_LOOK_OPTIONS.map((look) => (
+                  <button
+                    key={look.id}
+                    onClick={() =>
+                      onUpdateClip(selectedClip.id, { colorLook: look.id as ColorLook })
+                    }
+                    className={`flex w-full items-center justify-between rounded border px-2.5 py-1.5 text-xs ${
+                      selectedClip.colorLook === look.id
+                        ? 'border-[#2563EB] bg-[#2563EB]/15 text-white'
+                        : 'border-white/[0.07] bg-[#14171D] text-slate-300 hover:border-white/20'
+                    }`}
+                  >
+                    <span>{look.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Handlebar Buzz Stabilization */}
+            <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-2.5 py-2">
+              <div>
+                <div className="text-xs font-medium text-slate-200">
+                  Handlebar Buzz Stabilization
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Smooths rough asphalt micro-vibrations
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={selectedClip.stabilize}
+                onChange={(e) =>
+                  onUpdateClip(selectedClip.id, { stabilize: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#2563EB]"
+              />
+            </label>
+
+            {/* Outgoing Clip Transition (8 types) */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <span className="text-xs font-medium text-slate-200">Outgoing Transition</span>
+              <select
+                value={selectedClip.transitionOut}
+                onChange={(e) =>
+                  onUpdateClip(selectedClip.id, {
+                    transitionOut: e.target.value as TransitionType,
+                  })
+                }
+                className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#2563EB] focus:outline-none"
+              >
+                {TRANSITION_OPTIONS.map((tr) => (
+                  <option key={tr.id} value={tr.id}>
+                    {tr.label}
+                  </option>
+                ))}
+              </select>
+              {selectedClip.transitionOut !== 'cut' && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-400">Duration</span>
+                    <span className="font-mono-tabular text-slate-200">
+                      {selectedClip.transitionDurationSec.toFixed(1)}s
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={2.0}
+                    step={0.1}
+                    value={selectedClip.transitionDurationSec}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, {
+                        transitionDurationSec: parseFloat(e.target.value),
+                      })
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+              )}
+            </div>
+
+            {project.clips.length > 1 && (
+              <button
+                onClick={() => onDeleteClip(selectedClip.id)}
+                className="flex w-full items-center justify-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Remove Clip from Timeline
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* ============== MOVING RIDER TRACKER INSPECTOR ============== */}
+        {selectedTracker && (
+          <div className="space-y-3.5">
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-400">Rider Name</span>
+                <input
+                  value={selectedTracker.riderName}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, { riderName: e.target.value })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white focus:border-[#2563EB] focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-400">Role / Tag Label</span>
+                <input
+                  value={selectedTracker.subLabel}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, { subLabel: e.target.value })
+                  }
+                  placeholder="LEAD, SPRINTER, KOM..."
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white focus:border-[#2563EB] focus:outline-none"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between rounded border border-white/[0.07] bg-[#14171D] px-2.5 py-2 text-xs">
+                <span className="text-slate-200">Append Live Speed Readout</span>
+                <input
+                  type="checkbox"
+                  checked={selectedTracker.showLiveMetrics}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, {
+                      showLiveMetrics: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-[#2563EB]"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Start (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={Number(selectedTracker.startTimeSec.toFixed(1))}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, {
+                      startTimeSec: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">End (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.5}
+                  value={Number(selectedTracker.endTimeSec.toFixed(1))}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, {
+                      endTimeSec: Math.max(
+                        selectedTracker.startTimeSec + 0.5,
+                        parseFloat(e.target.value) || 5
+                      ),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[11px] text-slate-400">Pointer Style &amp; Accent</span>
+              <div className="grid grid-cols-3 gap-1">
+                {(['ring', 'solid', 'crosshair'] as const).map((ds) => (
+                  <button
+                    key={ds}
+                    onClick={() => onUpdateTracker(selectedTracker.id, { dotStyle: ds })}
+                    className={`rounded border py-1 text-[11px] capitalize ${
+                      selectedTracker.dotStyle === ds
+                        ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                        : 'border-white/10 bg-[#14171D] text-slate-400'
+                    }`}
+                  >
+                    {ds}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {ACCENT_SWATCHES.slice(0, 7).map((c) => (
+                  <button
+                    key={c}
+                    onClick={() => onUpdateTracker(selectedTracker.id, { color: c })}
+                    className={`h-5 w-5 rounded-full border ${
+                      selectedTracker.color === c ? 'border-white scale-110' : 'border-white/20'
+                    }`}
+                    style={{ backgroundColor: c }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">Pointer Length</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {selectedTracker.pointerLength}px
+                </span>
+              </div>
+              <input
+                type="range"
+                min={20}
+                max={120}
+                value={selectedTracker.pointerLength}
+                onChange={(e) =>
+                  onUpdateTracker(selectedTracker.id, {
+                    pointerLength: parseInt(e.target.value, 10),
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">Card Opacity</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {Math.round(selectedTracker.pillOpacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.25}
+                max={1}
+                step={0.05}
+                value={selectedTracker.pillOpacity}
+                onChange={(e) =>
+                  onUpdateTracker(selectedTracker.id, {
+                    pillOpacity: parseFloat(e.target.value),
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+
+            {/* Motion Keyframes */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-200">
+                  Motion Keyframes ({selectedTracker.keyframes.length})
+                </span>
+                <button
+                  onClick={() => onAddOrUpdateTrackerKeyframe(selectedTracker.id)}
+                  className="flex items-center gap-1 rounded bg-[#20242B] border border-white/10 px-2 py-1 text-[11px] font-medium text-slate-100 hover:border-[#F59E0B]"
+                >
+                  <Plus className="h-3 w-3" /> Key @ {playheadSec.toFixed(1)}s
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-500">
+                Scrub to any frame and drag the rider pin directly on the video canvas to auto-keyframe smooth tracking.
+              </p>
+            </div>
+
+            <button
+              onClick={() => onDeleteTracker(selectedTracker.id)}
+              className="flex w-full items-center justify-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete Rider Tracker
+            </button>
+          </div>
+        )}
+
+        {/* ============== TIMED TEXT INSPECTOR ============== */}
+        {selectedText && (
+          <div className="space-y-3.5">
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-slate-400">Headline Text</span>
+              <input
+                value={selectedText.text}
+                onChange={(e) => onUpdateText(selectedText.id, { text: e.target.value })}
+                className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white focus:border-[#2563EB] focus:outline-none"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-slate-400">Subtitle (Optional)</span>
+              <input
+                value={selectedText.subText ?? ''}
+                onChange={(e) => onUpdateText(selectedText.id, { subText: e.target.value })}
+                className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white focus:border-[#2563EB] focus:outline-none"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-slate-400">Font Family</span>
+              <select
+                value={selectedText.fontFamily}
+                onChange={(e) =>
+                  onUpdateText(selectedText.id, {
+                    fontFamily: e.target.value as TextOverlay['fontFamily'],
+                  })
+                }
+                className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white"
+              >
+                <option value="Barlow Condensed">Barlow Condensed (Broadcast)</option>
+                <option value="Plus Jakarta Sans">Plus Jakarta Sans (Clean Modern)</option>
+                <option value="Playfair Display">Playfair Display (Editorial Serif)</option>
+                <option value="JetBrains Mono">JetBrains Mono (Journal)</option>
+              </select>
+            </label>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">Font Size</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {selectedText.fontSize}px
+                </span>
+              </div>
+              <input
+                type="range"
+                min={18}
+                max={86}
+                value={selectedText.fontSize}
+                onChange={(e) =>
+                  onUpdateText(selectedText.id, { fontSize: parseInt(e.target.value, 10) })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[11px] text-slate-400">Backdrop Style</span>
+              <div className="grid grid-cols-4 gap-1">
+                {(['none', 'shadow', 'frosted', 'solid'] as const).map((bd) => (
+                  <button
+                    key={bd}
+                    onClick={() => onUpdateText(selectedText.id, { backdrop: bd })}
+                    className={`rounded border py-1 text-[11px] capitalize ${
+                      selectedText.backdrop === bd
+                        ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                        : 'border-white/10 bg-[#14171D] text-slate-400'
+                    }`}
+                  >
+                    {bd}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Start (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={Number(selectedText.startTimeSec.toFixed(1))}
+                  onChange={(e) =>
+                    onUpdateText(selectedText.id, {
+                      startTimeSec: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">End (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.5}
+                  value={Number(selectedText.endTimeSec.toFixed(1))}
+                  onChange={(e) =>
+                    onUpdateText(selectedText.id, {
+                      endTimeSec: Math.max(
+                        selectedText.startTimeSec + 0.5,
+                        parseFloat(e.target.value) || 4
+                      ),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {ACCENT_SWATCHES.map((c) => (
+                <button
+                  key={c}
+                  onClick={() => onUpdateText(selectedText.id, { color: c })}
+                  className={`h-5 w-5 rounded-full border ${
+                    selectedText.color === c ? 'border-white scale-110' : 'border-white/20'
+                  }`}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+            </div>
+
+            <button
+              onClick={() => onDeleteText(selectedText.id)}
+              className="flex w-full items-center justify-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete Text Overlay
+            </button>
+          </div>
+        )}
+
+        {/* ============== MOST VALUABLE RIDER (MVR) CARD EDITOR ============== */}
+        {isMvrSelected && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-2.5 py-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">Show MVR Spotlight Card</div>
+                <div className="text-[10px] text-slate-500">Plays right before the Outro</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={mvr.enabled}
+                onChange={(e) => onUpdateMvrCard({ enabled: e.target.checked })}
+                className="h-4 w-4 accent-[#E5731B]"
+              />
+            </div>
+
+            {/* Rider Headshot Portrait */}
+            <div className="flex items-center gap-2.5 rounded-md border border-white/[0.08] bg-[#14171D] p-2.5">
+              <div className="relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#E5731B]/85 bg-[#0B1220]">
+                {mvr.photoDataUrl ? (
+                  <img
+                    src={mvr.photoDataUrl}
+                    alt={mvr.riderName}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <span className="font-hud text-sm font-bold text-[#FDBA74]">
+                    {(mvr.riderName || 'MVR')
+                      .split(/\s+/)
+                      .filter(Boolean)
+                      .slice(0, 2)
+                      .map((p) => p[0]?.toUpperCase())
+                      .join('')}
+                  </span>
+                )}
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => mvrPhotoInputRef.current?.click()}
+                    className="flex items-center gap-1 rounded bg-[#2563EB] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#1D4ED8]"
+                  >
+                    <Upload className="h-3 w-3" />
+                    {mvr.photoDataUrl ? 'Replace Photo' : 'Upload Headshot'}
+                  </button>
+                  {mvr.photoDataUrl && (
+                    <button
+                      onClick={() => onUpdateMvrCard({ photoDataUrl: null })}
+                      className="rounded border border-white/10 px-1.5 py-1 text-[10px] text-slate-400 hover:text-rose-300"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-500">Circular auto-cropped rider portrait</div>
+              </div>
+            </div>
+
+            {/* Theme & Duration */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-400">Card Theme</span>
+                <span className="font-mono-tabular text-slate-200">{mvr.durationSec}s</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <div className="flex flex-1 rounded bg-[#111317] p-0.5 border border-white/[0.08]">
+                  {(
+                    [
+                      { id: 'velong', lbl: 'Velong' },
+                      { id: 'gold', lbl: 'Gold' },
+                      { id: 'ft-sponsor', lbl: 'FT Care' },
+                    ] as const
+                  ).map((th) => (
+                    <button
+                      key={th.id}
+                      onClick={() => onUpdateMvrCard({ theme: th.id })}
+                      className={`flex-1 rounded py-1 text-[10px] font-semibold transition-colors ${
+                        mvr.theme === th.id
+                          ? th.id === 'ft-sponsor'
+                            ? 'bg-[#288FD4] text-white'
+                            : th.id === 'gold'
+                            ? 'bg-[#D97706] text-white'
+                            : 'bg-[#E5731B] text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {th.lbl}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  value={mvr.durationSec}
+                  onChange={(e) => onUpdateMvrCard({ durationSec: parseFloat(e.target.value) })}
+                  className="rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-[11px] text-slate-100"
+                >
+                  {[2, 3, 4, 5, 6, 8, 10].map((s) => (
+                    <option key={s} value={s}>
+                      {s}s
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Identity & Copy */}
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Club Header</span>
+                <input
+                  value={mvr.clubLabel ?? 'VELONG COMMUNITY'}
+                  onChange={(e) => onUpdateMvrCard({ clubLabel: e.target.value })}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#E5731B] focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Award Title</span>
+                <input
+                  value={mvr.awardTitle}
+                  onChange={(e) => onUpdateMvrCard({ awardTitle: e.target.value })}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#E5731B] focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Rider Name</span>
+                <input
+                  value={mvr.riderName}
+                  onChange={(e) => onUpdateMvrCard({ riderName: e.target.value })}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs font-semibold text-white focus:border-[#E5731B] focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Subtitle / Highlight</span>
+                <input
+                  value={mvr.subtitle}
+                  onChange={(e) => onUpdateMvrCard({ subtitle: e.target.value })}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-200 focus:border-[#E5731B] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            {/* 3 Editable Highlight Stat Tiles */}
+            <div className="space-y-1.5 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-300">Spotlight Stats (3 Tiles)</span>
+                <button
+                  onClick={() => {
+                    const imp = project.hud.units === 'imperial';
+                    onUpdateMvrCard({
+                      stat1Label: 'PEAK POWER',
+                      stat1Value: `${Math.round(ride.summary.maxPowerW)} W`,
+                      stat2Label: 'TOP SPEED',
+                      stat2Value: imp
+                        ? `${(ride.summary.maxSpeedKph * 0.621371).toFixed(1)} mph`
+                        : `${ride.summary.maxSpeedKph.toFixed(1)} km/h`,
+                      stat3Label: 'DISTANCE',
+                      stat3Value: imp
+                        ? `${(ride.summary.totalDistanceKm * 0.621371).toFixed(1)} mi`
+                        : `${ride.summary.totalDistanceKm.toFixed(1)} km`,
+                    });
+                  }}
+                  className="text-[10px] font-medium text-[#60A5FA] hover:text-white"
+                >
+                  Auto-Fill Ride Stats
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {[
+                  { lk: 'stat1Label' as const, vk: 'stat1Value' as const, n: 1 },
+                  { lk: 'stat2Label' as const, vk: 'stat2Value' as const, n: 2 },
+                  { lk: 'stat3Label' as const, vk: 'stat3Value' as const, n: 3 },
+                ].map((row) => (
+                  <div key={row.n} className="grid grid-cols-2 gap-1.5">
+                    <input
+                      value={mvr[row.lk]}
+                      onChange={(e) => onUpdateMvrCard({ [row.lk]: e.target.value })}
+                      placeholder={`Stat ${row.n} Label`}
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[10px] uppercase text-slate-400 focus:border-[#E5731B] focus:outline-none"
+                    />
+                    <input
+                      value={mvr[row.vk]}
+                      onChange={(e) => onUpdateMvrCard({ [row.vk]: e.target.value })}
+                      placeholder={`Value ${row.n}`}
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-[11px] font-semibold text-white focus:border-[#E5731B] focus:outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Footer & Sponsor Plate */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Show FT Cycle Care Logo Plate</span>
+                <input
+                  type="checkbox"
+                  checked={mvr.showSponsorPlate !== false}
+                  onChange={(e) => onUpdateMvrCard({ showSponsorPlate: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#288FD4]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Footer Tagline</span>
+                <input
+                  value={mvr.footerText ?? 'PRESENTED BY FT CYCLE CARE  ·  VELONG CLUB'}
+                  onChange={(e) => onUpdateMvrCard({ footerText: e.target.value })}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-[#E5731B] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            <button
+              onClick={onJumpToMvrCard}
+              className="flex w-full items-center justify-center gap-1.5 rounded bg-[#E5731B] py-2 text-xs font-semibold text-white hover:bg-[#C86014] transition-colors"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Jump &amp; Preview MVR Card
+            </button>
+          </div>
+        )}
+
+        {/* ============== OUTRO SUMMARY CARD EDITOR ============== */}
+        {isOutroSelected && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-2.5 py-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">Show Ride Summary Outro</div>
+                <div className="text-[10px] text-slate-500">Animated route flyover &amp; final stats</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={outro.enabled}
+                onChange={(e) => onUpdateOutroCard({ enabled: e.target.checked })}
+                className="h-4 w-4 accent-emerald-500"
+              />
+            </div>
+
+            {/* Theme & Duration */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-400">Outro Theme &amp; Duration</span>
+                <span className="font-mono-tabular text-emerald-300">{outro.durationSec}s</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <div className="flex flex-1 rounded bg-[#111317] p-0.5 border border-white/[0.08]">
+                  {(
+                    [
+                      { id: 'velong', lbl: 'Velong' },
+                      { id: 'dark', lbl: 'Dark' },
+                      { id: 'ft-sponsor', lbl: 'FT' },
+                      { id: 'gold', lbl: 'Gold' },
+                    ] as const
+                  ).map((th) => (
+                    <button
+                      key={th.id}
+                      onClick={() => onUpdateOutroCard({ theme: th.id })}
+                      className={`flex-1 rounded py-1 text-[10px] font-semibold transition-colors ${
+                        outro.theme === th.id
+                          ? th.id === 'ft-sponsor'
+                            ? 'bg-[#288FD4] text-white'
+                            : th.id === 'gold'
+                            ? 'bg-[#D97706] text-white'
+                            : th.id === 'dark'
+                            ? 'bg-[#2563EB] text-white'
+                            : 'bg-[#E5731B] text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {th.lbl}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  value={outro.durationSec}
+                  onChange={(e) =>
+                    onUpdateOutroCard({ durationSec: parseFloat(e.target.value) })
+                  }
+                  className="rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-[11px] text-slate-100"
+                >
+                  {[2, 3, 4, 5, 6, 8, 10].map((s) => (
+                    <option key={s} value={s}>
+                      {s}s
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Headlines & Copy */}
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Top Kicker Label</span>
+                <input
+                  value={outro.kickerLabel}
+                  onChange={(e) => onUpdateOutroCard({ kickerLabel: e.target.value })}
+                  placeholder="RIDE SUMMARY"
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">
+                  Outro Headline (blank = ride title)
+                </span>
+                <input
+                  value={outro.title}
+                  onChange={(e) => onUpdateOutroCard({ title: e.target.value })}
+                  placeholder={ride.name.replace(/_/g, ' ')}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs font-semibold text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Subtitle / Ride Date</span>
+                <input
+                  value={outro.subtitle}
+                  onChange={(e) => onUpdateOutroCard({ subtitle: e.target.value })}
+                  placeholder="VELONG COMMUNITY · SUNDAY PELOTON"
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+              </label>
+            </div>
+
+            {/* Visual Elements Toggles */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Animated Route Flyover Map</span>
+                <input
+                  type="checkbox"
+                  checked={outro.showRouteMap}
+                  onChange={(e) => onUpdateOutroCard({ showRouteMap: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-emerald-500"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Powered by FT Cycle Care Badge</span>
+                <input
+                  type="checkbox"
+                  checked={outro.showPoweredByBadge}
+                  onChange={(e) => onUpdateOutroCard({ showPoweredByBadge: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#288FD4]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">
+                  Custom Footer Note (optional)
+                </span>
+                <input
+                  value={outro.footerText}
+                  onChange={(e) => onUpdateOutroCard({ footerText: e.target.value })}
+                  placeholder="e.g. FOLLOW @VELONGCOMMUNITY"
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+              </label>
+            </div>
+
+            {/* 4 Editable Outro Stat Tiles (blank value = live animated ride count-up) */}
+            <div className="space-y-1.5 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-300">Summary Stats (4 Tiles)</span>
+                <button
+                  onClick={() =>
+                    onUpdateOutroCard({
+                      stat1Label: 'DISTANCE',
+                      stat1Value: '',
+                      stat2Label: 'ELEVATION GAIN',
+                      stat2Value: '',
+                      stat3Label: 'AVG / MAX SPEED',
+                      stat3Value: '',
+                      stat4Label: 'AVG POWER',
+                      stat4Value: '',
+                    })
+                  }
+                  className="text-[10px] font-medium text-[#60A5FA] hover:text-white"
+                  title="Leave values blank to auto-count live from your ride telemetry"
+                >
+                  Reset to Live Auto
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-500">
+                Leave any value blank to use animated live ride stats, or type custom numbers.
+              </p>
+              <div className="space-y-1.5">
+                {[
+                  { lk: 'stat1Label' as const, vk: 'stat1Value' as const, ph: 'Auto Distance' },
+                  { lk: 'stat2Label' as const, vk: 'stat2Value' as const, ph: 'Auto Gain' },
+                  { lk: 'stat3Label' as const, vk: 'stat3Value' as const, ph: 'Auto Avg/Max Spd' },
+                  { lk: 'stat4Label' as const, vk: 'stat4Value' as const, ph: 'Auto Avg Power' },
+                ].map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-2 gap-1.5">
+                    <input
+                      value={outro[row.lk]}
+                      onChange={(e) => onUpdateOutroCard({ [row.lk]: e.target.value })}
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[10px] uppercase text-slate-400 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <input
+                      value={outro[row.vk]}
+                      onChange={(e) => onUpdateOutroCard({ [row.vk]: e.target.value })}
+                      placeholder={row.ph}
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-[11px] font-semibold text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              onClick={onJumpToOutroCard}
+              className="flex w-full items-center justify-center gap-1.5 rounded bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Jump &amp; Preview Outro Card
+            </button>
+          </div>
+        )}
+
+        {/* ============== GLOBAL HUD, WIDGETS, SYNC & AUDIO INSPECTOR ============== */}
+        {!selectedClip &&
+          !selectedTransitionClip &&
+          !selectedTracker &&
+          !selectedText &&
+          !isMvrSelected &&
+          !isOutroSelected && (
+          <div className="space-y-5">
+            {/* Quick End-Card Editors (MVR & Outro) */}
+            <section className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={onJumpToMvrCard}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-[#E5731B]/50 bg-[#E5731B]/15 px-2 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
+              >
+                <Trophy className="h-3.5 w-3.5" />
+                Edit MVR Card
+              </button>
+              <button
+                onClick={onJumpToOutroCard}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-emerald-500/50 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600 hover:text-white transition-colors"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Edit Outro
+              </button>
+            </section>
+
+            {/* Active Style Overview */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-xs font-semibold text-slate-100">
+                  {activeCustomStyle
+                    ? activeCustomStyle.name
+                    : `#${activeStyle.id} ${activeStyle.name}`}
+                </span>
+                <span className="shrink-0 text-[11px] text-slate-400">
+                  {activeCustomStyle ? 'Custom Style' : activeStyle.pack}
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                {activeCustomStyle ? activeCustomStyle.description : activeStyle.description}
+              </p>
+
+              {/* Accent Swatches */}
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-xs text-slate-400">Accent</span>
+                <div className="flex items-center gap-1.5">
+                  {ACCENT_SWATCHES.map((c) => (
+                    <button
+                      key={c}
+                      onClick={() => onUpdateHud({ accentColor: c })}
+                      className={`h-4 w-4 rounded-full border transition-transform ${
+                        project.hud.accentColor.toLowerCase() === c.toLowerCase()
+                          ? 'border-white scale-115'
+                          : 'border-white/20'
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            {/* Units, Smoothing, Scale & Opacity */}
+            <section className="space-y-3 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-slate-300">Units</span>
+                <div className="flex rounded-md bg-[#111317] p-0.5 border border-white/[0.08]">
+                  <button
+                    onClick={() => onUpdateHud({ units: 'metric' })}
+                    className={`rounded px-2.5 py-1 text-[11px] font-medium ${
+                      project.hud.units === 'metric'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    km/h · m
+                  </button>
+                  <button
+                    onClick={() => onUpdateHud({ units: 'imperial' })}
+                    className={`rounded px-2.5 py-1 text-[11px] font-medium ${
+                      project.hud.units === 'imperial'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    mph · ft
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-slate-300">Power / Data Smoothing</span>
+                <div className="flex rounded-md bg-[#111317] p-0.5 border border-white/[0.08]">
+                  {([1, 3, 5] as const).map((sec) => (
+                    <button
+                      key={sec}
+                      onClick={() => onUpdateHud({ smoothingSec: sec })}
+                      className={`rounded px-2 py-1 font-mono-tabular text-[11px] font-medium ${
+                        project.hud.smoothingSec === sec
+                          ? 'bg-[#2563EB] text-white'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-400">HUD Global Scale</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(project.hud.hudScale * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.75}
+                  max={1.35}
+                  step={0.05}
+                  value={project.hud.hudScale}
+                  onChange={(e) => onUpdateHud({ hudScale: parseFloat(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-400">HUD Opacity</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(project.hud.hudOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.35}
+                  max={1}
+                  step={0.05}
+                  value={project.hud.hudOpacity}
+                  onChange={(e) => onUpdateHud({ hudOpacity: parseFloat(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </div>
+            </section>
+
+            {/* Quick Map Controls right in Inspector */}
+            <section className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">Map Shape &amp; Opacity</span>
+                <div className="flex rounded bg-[#111317] p-0.5 border border-white/[0.08]">
+                  <button
+                    onClick={() => onUpdateHud({ mapShape: 'square' })}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      project.hud.mapShape === 'square'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    Square
+                  </button>
+                  <button
+                    onClick={() => onUpdateHud({ mapShape: 'round' })}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      project.hud.mapShape === 'round'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    Round
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-400">Map Opacity</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(project.hud.mapOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={project.hud.mapOpacity}
+                  onChange={(e) => onUpdateHud({ mapOpacity: parseFloat(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </div>
+            </section>
+
+            {/* Individual Widget Toggles & Scale */}
+            <section className="space-y-2 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">
+                  Editable Gauges (Drag on Stage)
+                </span>
+                <button
+                  onClick={onResetWidgets}
+                  className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+                  title="Reset widget positions"
+                >
+                  <RotateCcw className="h-3 w-3" /> Reset
+                </button>
+              </div>
+              <div className="space-y-1">
+                {WIDGET_LABELS.map(({ key, label }) => {
+                  const w = project.hud.widgets[key] ?? {
+                    dx: 0,
+                    dy: 0,
+                    scale: 1,
+                    visible: true,
+                  };
+                  const isSel = selectedWidgetKey === key;
+                  return (
+                    <div
+                      key={key}
+                      className={`rounded border px-2.5 py-1.5 ${
+                        isSel
+                          ? 'border-[#2563EB] bg-[#2563EB]/12'
+                          : 'border-white/[0.07] bg-[#14171D]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-200">{label}</span>
+                        <button
+                          onClick={() =>
+                            onUpdateHud({
+                              widgets: {
+                                ...project.hud.widgets,
+                                [key]: { ...w, visible: !w.visible },
+                              },
+                            })
+                          }
+                          className="text-slate-400 hover:text-white"
+                        >
+                          {w.visible ? (
+                            <Eye className="h-3.5 w-3.5 text-[#38BDF8]" />
+                          ) : (
+                            <EyeOff className="h-3.5 w-3.5 text-slate-600" />
+                          )}
+                        </button>
+                      </div>
+                      {isSel && w.visible && (
+                        <div className="mt-2 space-y-2 border-t border-white/[0.07] pt-1.5">
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-slate-400">Horizontal (X)</span>
+                              <span className="font-mono-tabular text-slate-200">
+                                {w.dx >= 0 ? '+' : ''}
+                                {Math.round(w.dx * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-1}
+                              max={1}
+                              step={0.01}
+                              value={w.dx}
+                              onChange={(e) =>
+                                onUpdateHud({
+                                  widgets: {
+                                    ...project.hud.widgets,
+                                    [key]: { ...w, dx: parseFloat(e.target.value) },
+                                  },
+                                })
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-slate-400">Vertical (Y)</span>
+                              <span className="font-mono-tabular text-slate-200">
+                                {w.dy >= 0 ? '+' : ''}
+                                {Math.round(w.dy * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-1}
+                              max={1}
+                              step={0.01}
+                              value={w.dy}
+                              onChange={(e) =>
+                                onUpdateHud({
+                                  widgets: {
+                                    ...project.hud.widgets,
+                                    [key]: { ...w, dy: parseFloat(e.target.value) },
+                                  },
+                                })
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-slate-400">Widget Scale</span>
+                              <span className="font-mono-tabular text-slate-200">
+                                {Math.round(w.scale * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.6}
+                              max={1.6}
+                              step={0.05}
+                              value={w.scale}
+                              onChange={(e) =>
+                                onUpdateHud({
+                                  widgets: {
+                                    ...project.hud.widgets,
+                                    [key]: { ...w, scale: parseFloat(e.target.value) },
+                                  },
+                                })
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Telemetry Sync Offset + 1-Click Auto-Sync + Fine Frame Nudges + 2-Point Clock Drift */}
+            <section className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">Telemetry Sync &amp; Drift</span>
+                <span className="font-mono-tabular text-[#F59E0B]">
+                  {project.syncOffsetMs >= 0 ? '+' : ''}
+                  {(project.syncOffsetMs / 1000).toFixed(2)}s
+                </span>
+              </div>
+              <button
+                onClick={onAutoSyncByClock}
+                className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                Auto-Sync by Video / FIT Clock
+              </button>
+              <input
+                type="range"
+                min={-15000}
+                max={15000}
+                step={33}
+                value={project.syncOffsetMs}
+                onChange={(e) => onUpdateSyncOffset(parseInt(e.target.value, 10))}
+                className="studio-slider w-full"
+              />
+              <div className="grid grid-cols-6 gap-1">
+                {[
+                  { d: -1000, lbl: '-1s' },
+                  { d: -100, lbl: '-0.1' },
+                  { d: -33, lbl: '-1f' },
+                  { d: 33, lbl: '+1f' },
+                  { d: 100, lbl: '+0.1' },
+                  { d: 1000, lbl: '+1s' },
+                ].map(({ d, lbl }) => (
+                  <button
+                    key={lbl}
+                    onClick={() => onUpdateSyncOffset(project.syncOffsetMs + d)}
+                    className="rounded border border-white/10 bg-[#14171D] py-1 font-mono-tabular text-[10px] text-slate-300 hover:border-white/25"
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              {/* 2-Point Clock Drift Correction */}
+              <div className="space-y-1.5 rounded border border-white/[0.07] bg-[#14171D] p-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="flex items-center gap-1 font-medium text-slate-300">
+                    <MapPin className="h-3 w-3 text-[#F59E0B]" />
+                    2-Point Clock Drift Sync
+                  </span>
+                  {(project.driftPins?.pin1TimelineSec !== null ||
+                    project.driftPins?.pin2TimelineSec !== null) && (
+                    <button
+                      onClick={onClearDriftPins}
+                      className="text-[10px] text-slate-400 hover:text-rose-300"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => onSetDriftPin(1)}
+                    className={`rounded border px-2 py-1 text-[10px] font-medium ${
+                      project.driftPins?.pin1TimelineSec != null
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/10 bg-[#111317] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {project.driftPins?.pin1TimelineSec != null
+                      ? `Pin 1 @ ${project.driftPins.pin1TimelineSec.toFixed(1)}s`
+                      : 'Set Pin 1 (Start)'}
+                  </button>
+                  <button
+                    onClick={() => onSetDriftPin(2)}
+                    className={`rounded border px-2 py-1 text-[10px] font-medium ${
+                      project.driftPins?.pin2TimelineSec != null
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/10 bg-[#111317] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {project.driftPins?.pin2TimelineSec != null
+                      ? `Pin 2 @ ${project.driftPins.pin2TimelineSec.toFixed(1)}s`
+                      : 'Set Pin 2 (End)'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Custom Lap Marker Placement */}
+              <div className="flex items-center justify-between gap-2 rounded border border-white/[0.07] bg-[#14171D] px-2.5 py-2">
+                <button
+                  onClick={onMarkLapAtPlayhead}
+                  className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-300 hover:text-emerald-200"
+                >
+                  <Flag className="h-3 w-3" />
+                  Mark Lap @ {playheadSec.toFixed(1)}s
+                </button>
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="font-mono-tabular text-slate-400">
+                    {project.customLapMarkersSec?.length ?? 0} splits
+                  </span>
+                  {(project.customLapMarkersSec?.length ?? 0) > 0 && (
+                    <button
+                      onClick={onClearCustomLaps}
+                      className="text-slate-400 hover:text-rose-300"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* Climb / Sprint Segment Chaser Zones */}
+            <section className="space-y-2 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">
+                  Climb &amp; Sprint Segments ({project.segments?.length ?? 0})
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() => onAddSegment('climb')}
+                  className="flex items-center justify-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                >
+                  <Mountain className="h-3 w-3" /> + Climb @ {playheadSec.toFixed(0)}s
+                </button>
+                <button
+                  onClick={() => onAddSegment('sprint')}
+                  className="flex items-center justify-center gap-1 rounded border border-sky-500/35 bg-sky-500/12 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20"
+                >
+                  <Zap className="h-3 w-3" /> + Sprint @ {playheadSec.toFixed(0)}s
+                </button>
+              </div>
+              {(project.segments ?? []).length > 0 && (
+                <div className="space-y-1.5">
+                  {(project.segments as SegmentZone[]).map((seg) => (
+                    <div
+                      key={seg.id}
+                      className="space-y-1.5 rounded border border-white/[0.08] bg-[#14171D] p-2 text-[11px]"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={seg.name}
+                          onChange={(e) => onUpdateSegment(seg.id, { name: e.target.value })}
+                          className="min-w-0 flex-1 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-[11px] font-medium text-slate-100 focus:border-[#2563EB] focus:outline-none"
+                        />
+                        <button
+                          onClick={() => onDeleteSegment(seg.id)}
+                          className="text-slate-500 hover:text-rose-400"
+                          title="Remove segment"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 font-mono-tabular text-[10px]">
+                        <label className="flex flex-col text-slate-500">
+                          Start (s)
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={0}
+                            value={seg.startTimeSec}
+                            onChange={(e) => {
+                              const v = Math.max(0, parseFloat(e.target.value) || 0);
+                              onUpdateSegment(seg.id, {
+                                startTimeSec: v,
+                                endTimeSec: Math.max(v + 1, seg.endTimeSec),
+                              });
+                            }}
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-slate-200 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                        <label className="flex flex-col text-slate-500">
+                          End (s)
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={seg.startTimeSec + 0.5}
+                            value={seg.endTimeSec}
+                            onChange={(e) =>
+                              onUpdateSegment(seg.id, {
+                                endTimeSec: Math.max(
+                                  seg.startTimeSec + 0.5,
+                                  parseFloat(e.target.value) || seg.startTimeSec + 1
+                                ),
+                              })
+                            }
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-slate-200 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                        <label className="flex flex-col text-slate-500">
+                          PR Goal (s)
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={1}
+                            value={seg.targetPrSec ?? 15}
+                            onChange={(e) =>
+                              onUpdateSegment(seg.id, {
+                                targetPrSec: Math.max(1, parseFloat(e.target.value) || 1),
+                              })
+                            }
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-emerald-300 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* HUD Auto-Hide / Fade-Out Ranges (for talking-head intros / title cards) */}
+            <section className="space-y-2 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">
+                  HUD Fade-Out Ranges ({project.hudFadeRanges?.length ?? 0})
+                </span>
+                <button
+                  onClick={onAddHudFadeRange}
+                  className="flex items-center gap-1 text-[11px] font-medium text-[#60A5FA] hover:text-white"
+                >
+                  <Plus className="h-3 w-3" /> Fade 4s @ {playheadSec.toFixed(0)}s
+                </button>
+              </div>
+              {(project.hudFadeRanges ?? []).length === 0 ? (
+                <p className="text-[10px] text-slate-500">
+                  Smoothly hide telemetry during talking-head intros, title cards, or scenic B-roll.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {(project.hudFadeRanges as HudFadeRange[]).map((fr) => (
+                    <div
+                      key={fr.id}
+                      className="space-y-1.5 rounded border border-white/[0.08] bg-[#14171D] p-2 text-[11px]"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={fr.label}
+                          onChange={(e) => onUpdateHudFadeRange(fr.id, { label: e.target.value })}
+                          className="min-w-0 flex-1 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-[11px] font-medium text-slate-100 focus:border-[#2563EB] focus:outline-none"
+                        />
+                        <button
+                          onClick={() => onDeleteHudFadeRange(fr.id)}
+                          className="text-slate-500 hover:text-rose-400"
+                          title="Remove HUD fade range"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 font-mono-tabular text-[10px]">
+                        <label className="flex flex-col text-slate-500">
+                          Start (s)
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={0}
+                            value={fr.startTimeSec}
+                            onChange={(e) => {
+                              const v = Math.max(0, parseFloat(e.target.value) || 0);
+                              onUpdateHudFadeRange(fr.id, {
+                                startTimeSec: v,
+                                endTimeSec: Math.max(v + 0.5, fr.endTimeSec),
+                              });
+                            }}
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-slate-200 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                        <label className="flex flex-col text-slate-500">
+                          End (s)
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={fr.startTimeSec + 0.5}
+                            value={fr.endTimeSec}
+                            onChange={(e) =>
+                              onUpdateHudFadeRange(fr.id, {
+                                endTimeSec: Math.max(
+                                  fr.startTimeSec + 0.5,
+                                  parseFloat(e.target.value) || fr.startTimeSec + 1
+                                ),
+                              })
+                            }
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-slate-200 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                        <label className="flex flex-col text-slate-500">
+                          Fade (s)
+                          <input
+                            type="number"
+                            step={0.1}
+                            min={0.1}
+                            max={2}
+                            value={fr.fadeSec}
+                            onChange={(e) =>
+                              onUpdateHudFadeRange(fr.id, {
+                                fadeSec: Math.max(0.1, Math.min(2, parseFloat(e.target.value) || 0.4)),
+                              })
+                            }
+                            className="mt-0.5 rounded border border-white/10 bg-[#111317] px-1.5 py-0.5 text-rose-300 focus:border-[#2563EB] focus:outline-none"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Audio, Wind Noise Reducer, Live VU Meter & Music Fade */}
+            <section className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
+                <span className="flex items-center gap-1.5">
+                  <Wind className="h-3.5 w-3.5 text-sky-400" />
+                  Audio Mix &amp; Wind Filter
+                </span>
+                <span className="font-mono-tabular text-[10px] text-slate-400">
+                  {audioLevel01 > 0.02
+                    ? `${Math.max(-48, Math.round(20 * Math.log10(audioLevel01)))} dB`
+                    : '-∞ dB'}
+                </span>
+              </div>
+
+              {/* Live Segmented Stereo VU Peak Meter */}
+              <div className="flex h-2.5 w-full items-center gap-[2px] rounded bg-[#111317] p-0.5">
+                {Array.from({ length: 20 }).map((_, idx) => {
+                  const thresh = (idx + 1) / 20;
+                  const lit = audioLevel01 >= thresh;
+                  const color =
+                    idx >= 16 ? 'bg-rose-500' : idx >= 12 ? 'bg-amber-400' : 'bg-emerald-400';
+                  return (
+                    <span
+                      key={idx}
+                      className={`h-full flex-1 rounded-[1px] transition-opacity duration-75 ${
+                        lit ? color : 'bg-white/[0.07]'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1">
+                {(['off', 'light', 'strong'] as WindNoiseLevel[]).map((lvl) => (
+                  <button
+                    key={lvl}
+                    onClick={() => onUpdateAudio({ windNoiseReducer: lvl })}
+                    className={`rounded border py-1.5 text-[11px] font-medium capitalize ${
+                      project.audio.windNoiseReducer === lvl
+                        ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                        : 'border-white/10 bg-[#14171D] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="flex items-center gap-1 text-slate-400">
+                    <Volume2 className="h-3 w-3" /> A1 Camera Audio
+                  </span>
+                  <span className="font-mono-tabular text-slate-300">
+                    {Math.round(project.audio.a1Volume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={project.audio.a1Volume}
+                  onChange={(e) => onUpdateAudio({ a1Volume: parseFloat(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-400">A2 Music Volume</span>
+                  <span className="font-mono-tabular text-slate-300">
+                    {Math.round(project.audio.a2Volume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={project.audio.a2Volume}
+                  onChange={(e) => onUpdateAudio({ a2Volume: parseFloat(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+
+                <div className="flex items-center justify-between pt-1 text-[11px]">
+                  <span className="text-slate-400">Music Fade In / Out</span>
+                  <div className="flex items-center gap-1">
+                    {[0, 1.5, 3].map((sec) => {
+                      const active = (project.audio.musicFadeOutSec ?? 2) === sec;
+                      return (
+                        <button
+                          key={sec}
+                          onClick={() =>
+                            onUpdateAudio({
+                              musicFadeInSec: sec > 0 ? Math.min(1.5, sec) : 0,
+                              musicFadeOutSec: sec,
+                            })
+                          }
+                          className={`rounded border px-1.5 py-0.5 font-mono-tabular text-[10px] ${
+                            active
+                              ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                              : 'border-white/10 bg-[#14171D] text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {sec === 0 ? 'Off' : `${sec}s`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};
