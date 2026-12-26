@@ -1,6 +1,14 @@
 export type AspectRatio = '16:9' | '9:16' | '4:5';
 export type UnitSystem = 'metric' | 'imperial';
-export type TimelineTool = 'select' | 'razor' | 'text' | 'tracker' | 'zoom';
+export type TimelineTool =
+  | 'select'
+  | 'ripple'
+  | 'rate'
+  | 'razor'
+  | 'hand'
+  | 'text'
+  | 'tracker'
+  | 'zoom';
 
 export type TransitionEasing = 'smooth' | 'snappy' | 'linear' | 'bounce';
 export type TransitionAlignment = 'center' | 'start' | 'end';
@@ -142,6 +150,8 @@ export interface VideoClip {
   trimEndSec: number;
   /** Optional explicit starting ride second inside the shared FIT/GPX file for multi-clip mixes */
   rideStartSec?: number;
+  /** Optional explicit ride-phase timeline start (sec from 0) allowing black-space gaps on V1 */
+  timelineStartSec?: number;
   speedMultiplier: number; // 0.5x to 8x
   colorLook: ColorLook;
   stabilize: boolean;
@@ -188,6 +198,8 @@ export interface TrackerKeyframe {
   y: number; // normalized 0..1
 }
 
+export type TrackerEasingMode = 'cubic-bezier' | 'ease-in-out' | 'catmull-rom' | 'linear';
+
 export interface RiderTracker {
   id: string;
   riderName: string;
@@ -200,6 +212,11 @@ export interface RiderTracker {
   dotStyle: 'ring' | 'solid' | 'crosshair';
   pillOpacity: number; // 0.2 to 1.0
   smoothing: number; // 0 to 1
+  easing?: TrackerEasingMode;
+  bezierHandles?: [number, number, number, number]; // [x1, y1, x2, y2]
+  autoTrack?: boolean; // Automatically track rider from 1 keyframe
+  autoTracked?: boolean; // Whether optical tracking waypoints were generated
+  anchorKeyframe?: TrackerKeyframe; // Original single user pin for re-tracking
   keyframes: TrackerKeyframe[];
 }
 
@@ -261,6 +278,7 @@ export interface ExtraAudioClip {
   startTimeSec: number; // Full timeline seconds (from 0)
   endTimeSec: number;
   sourceDurationSec: number;
+  trimStartSec?: number; // Source offset when start is clipped
   volume: number; // 0..1
   muted: boolean;
   lane: number; // 0, 1, 2... for stacking multiple audio files
@@ -278,6 +296,9 @@ export interface AudioConfig {
   a2Volume: number;
   musicFadeInSec?: number;
   musicFadeOutSec?: number;
+  musicStartSec?: number; // Full-timeline start for clipping Main Music (A2)
+  musicEndSec?: number; // Full-timeline end for clipping Main Music (A2)
+  musicTrimStartSec?: number; // Source offset when A2 start is clipped
   musicName: string | null;
   musicUrl: string | null;
 }
@@ -359,6 +380,8 @@ export interface MostValuableRiderConfig {
   stat3Label: string;
   stat3Value: string;
   durationSec: number;
+  /** Optional explicit full-timeline start sec (allows dragging & black-space gaps) */
+  timelineStartSec?: number;
   theme: 'velong' | 'gold' | 'ft-sponsor';
   showSponsorPlate?: boolean;
   footerText?: string;
@@ -367,6 +390,8 @@ export interface MostValuableRiderConfig {
 export interface OutroCardConfig {
   enabled: boolean;
   durationSec: number; // 2..10s
+  /** Optional explicit full-timeline start sec (allows dragging & black-space gaps) */
+  timelineStartSec?: number;
   kickerLabel: string;
   title: string;
   subtitle: string;
@@ -401,13 +426,15 @@ export interface MediaBinItem {
 
 export interface IntroSlateConfig {
   enabled: boolean;
-  durationSec: number; // 2..5s
+  durationSec: number; // 2..6s
   rideTitle: string;
   dateLabel: string;
   routeLabel: string;
   weatherLabel: string;
   roster: string[]; // Starting peloton roll-call
   showFtSponsor: boolean;
+  style?: 'velong-hype' | 'peloton-classic';
+  soundMode?: 'freewheel-drop' | 'freewheel-pure' | 'off';
 }
 
 export interface GroupRiderEntry {

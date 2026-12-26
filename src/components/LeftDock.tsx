@@ -213,11 +213,11 @@ function StyleMiniSchematic({ style, active }: { style: HudStyleMeta; active: bo
               background: `linear-gradient(90deg, ${FT_BLUE} 0%, ${FT_BLUE} 60%, ${FT_GOLD} 61%, ${FT_GOLD} 100%)`,
             }}
           />
-          <div className="absolute left-1.5 top-1.5 rounded-[2px] bg-white px-1 py-0.5 shadow-xs">
+          <div className="absolute left-1.5 top-1.5 overflow-hidden rounded-[2px] bg-white px-1 py-0.5 shadow-xs">
             <img
               src={FT_LOGO_URL}
               alt="FT Cycle Care"
-              className="h-3 w-auto max-w-[54px] object-contain"
+              className="h-3.5 w-auto max-w-[56px] scale-125 object-contain contrast-[1.35] saturate-[1.55] brightness-[0.94]"
             />
           </div>
         </>
@@ -615,7 +615,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       <input
         ref={fitInputRef}
         type="file"
-        accept=".fit,.gpx,.tcx"
+        accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -626,7 +626,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       <input
         ref={ghostInputRef}
         type="file"
-        accept=".fit,.gpx,.tcx"
+        accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -637,7 +637,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       <input
         ref={groupRiderFitInputRef}
         type="file"
-        accept=".fit,.gpx,.tcx"
+        accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -817,7 +817,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
               </button>
             </div>
             <p className="text-[10px] text-slate-500">
-              Click Preview on any clip to scrub, mark In/Out points, then insert onto Track V1.
+              Drag any clip onto Track V1 below, or click Preview to scrub and mark In/Out points.
             </p>
             <div className="space-y-1.5">
               {mediaBin.map((item) => {
@@ -826,7 +826,16 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 return (
                   <div
                     key={item.id}
+                    draggable={!item.transcoding}
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = 'copy';
+                      e.dataTransfer.setData('application/x-velostudio-bin-item', item.id);
+                      e.dataTransfer.setData('text/plain', `bin:${item.id}`);
+                    }}
+                    title="Drag onto Timeline Track V1 or click Preview"
                     className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors ${
+                      item.transcoding ? 'cursor-wait' : 'cursor-grab active:cursor-grabbing'
+                    } ${
                       isActive
                         ? 'border-[#38BDF8] bg-[#2680EB]/15'
                         : 'border-white/[0.07] bg-[#14171D] hover:border-white/20'
@@ -1572,23 +1581,63 @@ export const LeftDock: React.FC<LeftDockProps> = ({
             </div>
           </section>
 
-          {/* PELOTON ROLL-CALL INTRO SLATE — PLAYS AT 0s BEFORE RIDE FOOTAGE */}
+          {/* VELONG COMMUNITY BADASS INTRO SLATE — PLAYS AT 0s BEFORE RIDE FOOTAGE */}
           {project.introSlate && (
             <section className="space-y-2.5 border-t border-white/[0.08] pt-4">
               <div className="flex items-center justify-between">
                 <h2 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                  <Play className="h-3.5 w-3.5 text-[#38BDF8]" />
-                  Peloton Roll-Call Intro Slate
+                  <Play className="h-3.5 w-3.5 text-[#E5731B]" />
+                  Velong Community Intro + Freewheel Audio
                 </h2>
                 <input
                   type="checkbox"
                   checked={project.introSlate.enabled}
                   onChange={(e) => onUpdateIntroSlate({ enabled: e.target.checked })}
-                  className="h-4 w-4 accent-[#2563EB]"
-                  title="Show animated Velong Community opening card before ride footage"
+                  className="h-4 w-4 accent-[#E5731B]"
+                  title="Show animated Velong Community opening sequence before ride footage"
                 />
               </div>
               <div className="space-y-2 rounded-md border border-white/[0.08] bg-[#14171D] p-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="space-y-0.5">
+                    <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400">
+                      Intro Visual
+                    </span>
+                    <select
+                      value={project.introSlate.style ?? 'velong-hype'}
+                      onChange={(e) =>
+                        onUpdateIntroSlate({
+                          style: e.target.value as 'velong-hype' | 'peloton-classic',
+                        })
+                      }
+                      className="w-full rounded border border-white/10 bg-[#111317] px-1.5 py-1 text-[11px] font-medium text-slate-200 focus:border-[#E5731B] focus:outline-none"
+                    >
+                      <option value="velong-hype">Velong 72T Hype</option>
+                      <option value="peloton-classic">Classic Roll-Call</option>
+                    </select>
+                  </div>
+                  <div className="space-y-0.5">
+                    <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400">
+                      Freewheel Audio
+                    </span>
+                    <select
+                      value={project.introSlate.soundMode ?? 'freewheel-drop'}
+                      onChange={(e) =>
+                        onUpdateIntroSlate({
+                          soundMode: e.target.value as
+                            | 'freewheel-drop'
+                            | 'freewheel-pure'
+                            | 'off',
+                        })
+                      }
+                      className="w-full rounded border border-white/10 bg-[#111317] px-1.5 py-1 text-[11px] font-medium text-slate-200 focus:border-[#E5731B] focus:outline-none"
+                    >
+                      <option value="freewheel-drop">72T Buzz + Drop Beat</option>
+                      <option value="freewheel-pure">Pure 72T Freewheel</option>
+                      <option value="off">Silent</option>
+                    </select>
+                  </div>
+                </div>
                 <input
                   value={project.introSlate.rideTitle}
                   onChange={(e) => onUpdateIntroSlate({ rideTitle: e.target.value })}
@@ -1617,7 +1666,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 />
                 <div className="space-y-1">
                   <span className="text-[10px] text-slate-400">
-                    Starting Peloton Roster (comma-separated)
+                    Starting Peloton Roster (up to 12 riders, #1 = Lead)
                   </span>
                   <input
                     value={project.introSlate.roster.join(', ')}
@@ -1626,10 +1675,11 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                         roster: e.target.value
                           .split(',')
                           .map((r) => r.trim())
-                          .filter(Boolean),
+                          .filter(Boolean)
+                          .slice(0, 12),
                       })
                     }
-                    placeholder="M. ROSSI, L. VERDI, K. ADEYEMI, S. BENNETT"
+                    placeholder="BALO, TUNDE, CHIDI, SOLA..."
                     className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-200 focus:border-[#2563EB] focus:outline-none"
                   />
                 </div>
@@ -1652,18 +1702,20 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                     }
                     className="rounded border border-white/10 bg-[#111317] px-1.5 py-1 font-mono-tabular text-[11px] text-slate-200"
                   >
-                    <option value={2}>2s</option>
-                    <option value={3}>3s</option>
                     <option value={4}>4s</option>
                     <option value={5}>5s</option>
+                    <option value={6}>6s</option>
+                    <option value={7}>7s · Hit</option>
+                    <option value={8}>8s</option>
+                    <option value={10}>10s</option>
                   </select>
                 </div>
                 <button
                   onClick={onJumpToIntroSlate}
-                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2563EB]/60 bg-[#2563EB]/18 px-2.5 py-1.5 text-[11px] font-semibold text-[#93C5FD] hover:bg-[#2563EB] hover:text-white transition-colors"
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#E5731B]/70 bg-[#E5731B]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
                 >
                   <Play className="h-3 w-3" />
-                  Preview Intro Slate on Stage
+                  Play Velong Intro + Freewheel Audio
                 </button>
               </div>
             </section>

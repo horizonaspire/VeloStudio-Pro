@@ -205,23 +205,26 @@ export function renderVideoTrack({
     return;
   }
 
-  ctx.fillStyle = '#090B0E';
+  ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, width, height);
 
   if (!v1Visible || clips.length === 0) return;
 
   const { placements } = computeTimelinePlacements(clips);
+  const ordered = [...placements].sort((a, b) => a.timelineStartSec - b.timelineStartSec);
 
-  // Check if timelineSec falls inside ANY cut transition window (supporting center/start/end alignment!)
+  // Check if timelineSec falls inside ANY adjacent cut transition window (supporting center/start/end alignment!)
   let activeTransition: {
-    fromPlacement: (typeof placements)[number];
-    toPlacement: (typeof placements)[number];
+    fromPlacement: (typeof ordered)[number];
+    toPlacement: (typeof ordered)[number];
     rawT: number;
   } | null = null;
 
-  for (let i = 0; i < placements.length - 1; i++) {
-    const curP = placements[i];
-    const nextP = placements[i + 1];
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const curP = ordered[i];
+    const nextP = ordered[i + 1];
+    // Clips separated by a black-space gap do not cross-transition
+    if (Math.abs(nextP.timelineStartSec - curP.timelineEndSec) > 0.15) continue;
     if (curP.clip.transitionOut === 'cut' || curP.clip.transitionDurationSec <= 0) continue;
 
     const maxSafeDur = Math.min(
@@ -248,11 +251,12 @@ export function renderVideoTrack({
   }
 
   if (!activeTransition) {
-    let activeIdx = placements.findIndex(
+    const activeIdx = ordered.findIndex(
       (p) => timelineSec >= p.timelineStartSec && timelineSec < p.timelineEndSec
     );
-    if (activeIdx === -1) activeIdx = placements.length - 1;
-    const cur = placements[activeIdx];
+    // Inside a black-space gap before first clip, between clips, or after last clip -> keep true black!
+    if (activeIdx === -1) return;
+    const cur = ordered[activeIdx];
     const localSrcSec =
       cur.clip.trimStartSec + (timelineSec - cur.timelineStartSec) * cur.clip.speedMultiplier;
     drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);

@@ -149,28 +149,23 @@ function drawAnimatedCyclist(
   const crankAngle = opts.animSec * (effectiveCadence / 60) * Math.PI * 2;
   const pedalBounce = Math.sin(crankAngle * 2);
 
-  // Gentle road pitch (applied to BOTH road surface and bike so front & rear wheels stay 100% grounded & balanced)
-  const tiltFactor = opts.steepTiltBoost ? 0.015 : 0.008;
-  const pitchRad = clamp(-opts.gradePct * tiltFactor, -0.14, 0.11);
-
-  // Standing-climb lift on steep gradients
-  const isStandingClimb = opts.steepTiltBoost && opts.gradePct >= 5.5;
-  const standLift = isStandingClimb ? 4.0 : 0;
+  // Keep ride surface 100% flat and level across all Velong Radial HUDs
+  const sBike = s * 0.91;
+  const isStandingClimb = false;
+  const standLift = 0;
 
   ctx.save();
-  ctx.translate(cx, cy);
+  ctx.translate(cx, cy + 2.5 * s);
 
-  // Exact wheel + tire geometry so BOTH front & rear tires rest flush on the road line
-  const wheelR = 13.4 * s;
-  const tireStroke = Math.max(2.2, 3.0 * s);
-  const roadY = 23.5 * s;
+  // Exact wheel + tire geometry so BOTH front & rear tires rest flush on the 100% flat road line
+  const wheelR = 13.4 * sBike;
+  const tireStroke = Math.max(2.2, 3.0 * sBike);
+  const roadY = 23.8 * s;
   const roadHalfW = 54 * s;
   const wheelY = roadY - wheelR - tireStroke * 0.52;
 
-  // Apply road grade pitch to the entire road + bike assembly so neither wheel ever floats off the road
-  ctx.translate(0, roadY);
-  ctx.rotate(pitchRad);
-  ctx.translate(0, -roadY);
+  // Use sBike for bike/rider proportions while keeping road line 100% horizontal (0 rad pitch)
+  s = sBike;
 
   // Grounded road line directly kissing both front & rear tires
   ctx.save();
@@ -767,22 +762,22 @@ function drawVelongWingPill(
   ctx.fill();
 
   // Club header with real Velong logo
-  drawVelongLogo(ctx, x + 10 * u, y + 6 * u, 24 * u, 16 * u);
+  drawVelongLogo(ctx, x + 10 * u, y + 5 * u, 24 * u, 16 * u);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = lightMode ? '#0F172A' : '#F8FAFC';
   ctx.font = `800 ${Math.round(8.8 * u)}px "Plus Jakarta Sans", sans-serif`;
-  ctx.fillText('VELONG COMMUNITY', x + 38 * u, y + 11.5 * u);
+  ctx.fillText('VELONG COMMUNITY', x + 38 * u, y + 10.5 * u);
   ctx.fillStyle = VELONG_ORANGE;
   ctx.font = `700 ${Math.round(7.4 * u)}px "JetBrains Mono", monospace`;
-  ctx.fillText(subtitle, x + 38 * u, y + 21 * u);
+  ctx.fillText(subtitle, x + 38 * u, y + 19.5 * u);
 
   // Subtle horizontal divider
   ctx.strokeStyle = lightMode ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.10)';
   ctx.lineWidth = 1 * u;
   ctx.beginPath();
-  ctx.moveTo(x + 10 * u, y + 29 * u);
-  ctx.lineTo(x + w - 10 * u, y + 29 * u);
+  ctx.moveTo(x + 10 * u, y + 26.5 * u);
+  ctx.lineTo(x + w - 10 * u, y + 26.5 * u);
   ctx.stroke();
 
   // 3 live telemetry columns (Power, HR, Cadence)
@@ -797,41 +792,49 @@ function drawVelongWingPill(
     ctx.textAlign = 'center';
     ctx.fillStyle = lightMode ? '#64748B' : '#94A3B8';
     ctx.font = `700 ${Math.round(7.2 * u)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText(c.label, cx, y + 38.5 * u);
+    ctx.fillText(c.label, cx, y + 35 * u);
 
     ctx.fillStyle = c.color;
     ctx.font = `800 ${Math.round(13.5 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillText(c.val, cx, y + 52.5 * u);
+    ctx.fillText(c.val, cx, y + 48.5 * u);
 
     ctx.fillStyle = lightMode ? '#475569' : '#94A3B8';
     ctx.font = `700 ${Math.round(6.6 * u)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText(c.unit, cx, y + 61.5 * u);
+    ctx.fillText(c.unit, cx, y + 57.5 * u);
   });
 
-  // "POWERED BY [FT Cycle Care]" footer strip inside Velong telemetry wing
-  const footY = y + ht - 19 * u;
+  // Compact "POWERED BY [FT Cycle Care]" footer strip tightly grouped with bold logo
+  const footDivY = y + ht - 24 * u;
+  const footMidY = y + ht - 12 * u;
   ctx.strokeStyle = lightMode ? 'rgba(15, 23, 42, 0.10)' : 'rgba(255, 255, 255, 0.08)';
   ctx.lineWidth = 1 * u;
   ctx.beginPath();
-  ctx.moveTo(x + 10 * u, footY - 1.5 * u);
-  ctx.lineTo(x + w - 10 * u, footY - 1.5 * u);
+  ctx.moveTo(x + 10 * u, footDivY);
+  ctx.lineTo(x + w - 10 * u, footDivY);
   ctx.stroke();
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = lightMode ? '#475569' : '#94A3B8';
-  ctx.font = `800 ${Math.round(6.6 * u)}px "Plus Jakarta Sans", sans-serif`;
-  ctx.fillText('POWERED BY', x + 12 * u, footY + 8 * u);
+  ctx.fillStyle = lightMode ? '#334155' : '#CBD5E1';
+  ctx.font = `800 ${Math.round(7 * u)}px "Plus Jakarta Sans", sans-serif`;
+  const pbLabel = 'POWERED BY';
+  const pbTextW = ctx.measureText(pbLabel).width;
 
-  const ftW = Math.round(78 * u);
-  const ftH = Math.round(14.5 * u);
-  const ftX = x + w - ftW - 10 * u;
-  const ftY = footY + 0.8 * u;
+  const ftH = Math.round(17.5 * u);
+  const ftW = Math.round(62 * u);
+  const pbGap = Math.round(6 * u);
+  const pairW = pbTextW + pbGap + ftW;
+  const pairStartX = x + Math.max(10 * u, (w - pairW) / 2);
+
+  ctx.fillText(pbLabel, pairStartX, footMidY + 0.5 * u);
+
+  const ftX = pairStartX + pbTextW + pbGap;
+  const ftY = footMidY - ftH / 2;
   ctx.fillStyle = '#FFFFFF';
   ctx.beginPath();
   ctx.roundRect(ftX, ftY, ftW, ftH, 4 * u);
   ctx.fill();
-  drawFtLogo(ctx, ftX + 3 * u, ftY + 1 * u, ftW - 6 * u, ftH - 2 * u);
+  drawFtLogo(ctx, ftX + 2.5 * u, ftY + 1.2 * u, ftW - 5 * u, ftH - 2.4 * u);
 
   ctx.restore();
 }

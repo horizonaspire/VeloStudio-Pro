@@ -440,13 +440,15 @@ export function createInitialDemoProject(): StudioProject {
     },
     introSlate: {
       enabled: true,
-      durationSec: 3,
+      durationSec: 7,
       rideTitle: 'PASSO DELLO STELVIO · SUNDAY PELOTON',
       dateLabel: 'VELONG COMMUNITY · 07:15 AM ROLLOUT',
       routeLabel: 'BORMIO → STELVIO SUMMIT · 2,758 M',
       weatherLabel: '11°C · CLEAR ALPINE MORNING',
       roster: ['M. ROSSI', 'L. VERDI', 'K. ADEYEMI', 'S. BENNETT'],
       showFtSponsor: true,
+      style: 'velong-hype',
+      soundMode: 'freewheel-drop',
     },
     groupRiders: [
       {

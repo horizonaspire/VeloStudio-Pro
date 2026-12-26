@@ -23,6 +23,7 @@ import {
 import { renderSuperProAndVelongStyles } from './hudSuperPro';
 import { renderDeviceAndSponsorStyles } from './hudDevicesAndSponsor';
 import { renderVelongRadialStyles } from './hudVelongRadial';
+import { getVelongIntroMilestones } from './velongIntroAudio';
 import type {
   AspectRatio,
   CustomHudStyleDefinition,
@@ -69,6 +70,8 @@ export interface RenderHudParams {
   v3Visible: boolean;
   selectedItem: { kind: 'widget' | 'tracker' | 'text'; id: string } | null;
   isExporting?: boolean;
+  totalDurationSec?: number;
+  widgetTransitions?: Partial<Record<WidgetKey, number>>;
 }
 
 function fmtSpeed(kph: number, units: HudConfig['units']): { val: string; unit: string } {
@@ -466,30 +469,130 @@ function drawSpeedDial(
   ctx.restore();
 }
 
+/**
+ * Exact CSS-compatible cubic-bezier(x1, y1, x2, y2) time easing solver via Newton-Raphson + bisection.
+ */
+function solveCubicBezier(u: number, x1: number, y1: number, x2: number, y2: number): number {
+  const clamped = Math.max(0, Math.min(1, u));
+  if (clamped === 0 || clamped === 1) return clamped;
+
+  const sampleX = (t: number) =>
+    ((1 - 3 * x2 + 3 * x1) * t * t * t) + ((3 * x2 - 6 * x1) * t * t) + (3 * x1 * t);
+  const sampleDX = (t: number) =>
+    (3 * (1 - 3 * x2 + 3 * x1) * t * t) + (2 * (3 * x2 - 6 * x1) * t) + 3 * x1;
+  const sampleY = (t: number) =>
+    ((1 - 3 * y2 + 3 * y1) * t * t * t) + ((3 * y2 - 6 * y1) * t * t) + (3 * y1 * t);
+
+  let t = clamped;
+  for (let iter = 0; iter < 6; iter++) {
+    const err = sampleX(t) - clamped;
+    if (Math.abs(err) < 1e-5) return sampleY(t);
+    const d = sampleDX(t);
+    if (Math.abs(d) < 1e-6) break;
+    t = Math.max(0, Math.min(1, t - err / d));
+  }
+
+  let lo = 0;
+  let hi = 1;
+  t = clamped;
+  for (let iter = 0; iter < 10; iter++) {
+    const x = sampleX(t);
+    if (Math.abs(x - clamped) < 1e-5) break;
+    if (x < clamped) lo = t;
+    else hi = t;
+    t = 0.5 * (lo + hi);
+  }
+  return sampleY(t);
+}
+
 export function interpolateTrackerPosition(
   tracker: RiderTracker,
-  timelineSec: number
+  timelineSec: number,
+  liveSpeedKph?: number
 ): { x: number; y: number } {
   const kfs = [...tracker.keyframes].sort((a, b) => a.timeSec - b.timeSec);
   if (kfs.length === 0) return { x: 0.5, y: 0.4 };
+
+  // Single-keyframe auto-motion fallback when autoTrack is enabled and only 1 pin exists
+  if (kfs.length === 1) {
+    const k0 = kfs[0];
+    if (tracker.autoTrack && Math.abs(timelineSec - k0.timeSec) > 0.01) {
+      const dt = timelineSec - k0.timeSec;
+      const spdScale = liveSpeedKph ? Math.max(0.4, Math.min(1.8, liveSpeedKph / 32)) : 1;
+      const dx = Math.sin(dt * 0.75 * spdScale) * 0.012;
+      const dy = Math.cos(dt * 0.55 * spdScale) * 0.005;
+      return {
+        x: Math.max(0.04, Math.min(0.96, k0.x + dx)),
+        y: Math.max(0.06, Math.min(0.94, k0.y + dy)),
+      };
+    }
+    return { x: k0.x, y: k0.y };
+  }
+
   if (timelineSec <= kfs[0].timeSec) return { x: kfs[0].x, y: kfs[0].y };
   if (timelineSec >= kfs[kfs.length - 1].timeSec) {
     const last = kfs[kfs.length - 1];
     return { x: last.x, y: last.y };
   }
+
+  const easingMode = tracker.easing ?? 'cubic-bezier';
+  const [bx1, by1, bx2, by2] = tracker.bezierHandles ?? [0.42, 0.0, 0.58, 1.0];
+  const tension = Math.max(0, Math.min(1, tracker.smoothing ?? 0.75));
+
   for (let i = 0; i < kfs.length - 1; i++) {
-    const a = kfs[i];
-    const b = kfs[i + 1];
-    if (timelineSec >= a.timeSec && timelineSec <= b.timeSec) {
-      const span = Math.max(0.001, b.timeSec - a.timeSec);
-      let t = (timelineSec - a.timeSec) / span;
-      if (tracker.smoothing > 0.1) {
-        const smooth = t * t * (3 - 2 * t);
-        t = t + (smooth - t) * tracker.smoothing;
+    const p1 = kfs[i];
+    const p2 = kfs[i + 1];
+    if (timelineSec >= p1.timeSec && timelineSec <= p2.timeSec) {
+      const span = Math.max(0.001, p2.timeSec - p1.timeSec);
+      const rawT = (timelineSec - p1.timeSec) / span;
+
+      // 1. Time easing via Cubic Bezier solver
+      let s = rawT;
+      if (easingMode === 'cubic-bezier') {
+        const eased = solveCubicBezier(rawT, bx1, by1, bx2, by2);
+        s = rawT + (eased - rawT) * Math.max(0.25, tension);
+      } else if (easingMode === 'ease-in-out') {
+        const eased = solveCubicBezier(rawT, 0.45, 0, 0.55, 1);
+        s = rawT + (eased - rawT) * Math.max(0.25, tension);
+      } else if (easingMode === 'catmull-rom') {
+        // Gentle S-curve easing blended with continuous spline velocity
+        const eased = solveCubicBezier(rawT, 0.25, 0.1, 0.25, 1.0);
+        s = rawT + (eased - rawT) * (tension * 0.45);
       }
+
+      // 2. Spatial Bezier / Catmull-Rom curve through neighboring waypoints (when 3+ keyframes & non-linear)
+      if (easingMode !== 'linear' && kfs.length >= 3 && tension > 0.05) {
+        const p0 = kfs[Math.max(0, i - 1)];
+        const p3 = kfs[Math.min(kfs.length - 1, i + 2)];
+        // Convert Catmull-Rom tangents into exact Cubic Bezier control points CP1, CP2
+        const tangentScale = (1 / 6) * (0.4 + 0.6 * tension);
+        const cp1x = p1.x + (p2.x - p0.x) * tangentScale;
+        const cp1y = p1.y + (p2.y - p0.y) * tangentScale;
+        const cp2x = p2.x - (p3.x - p1.x) * tangentScale;
+        const cp2y = p2.y - (p3.y - p1.y) * tangentScale;
+
+        const omt = 1 - s;
+        const omt2 = omt * omt;
+        const s2 = s * s;
+        const x =
+          omt2 * omt * p1.x +
+          3 * omt2 * s * cp1x +
+          3 * omt * s2 * cp2x +
+          s2 * s * p2.x;
+        const y =
+          omt2 * omt * p1.y +
+          3 * omt2 * s * cp1y +
+          3 * omt * s2 * cp2y +
+          s2 * s * p2.y;
+        return {
+          x: Math.max(0.01, Math.min(0.99, x)),
+          y: Math.max(0.01, Math.min(0.99, y)),
+        };
+      }
+
       return {
-        x: a.x + (b.x - a.x) * t,
-        y: a.y + (b.y - a.y) * t,
+        x: p1.x + (p2.x - p1.x) * s,
+        y: p1.y + (p2.y - p1.y) * s,
       };
     }
   }
@@ -519,6 +622,8 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
     v3Visible,
     selectedItem,
     isExporting = false,
+    totalDurationSec,
+    widgetTransitions,
   } = params;
 
   const hitBoxes: StageHitBox[] = [];
@@ -565,7 +670,25 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
     ctx.fillRect(0, height - barH, width, barH);
   }
 
-  // Helper to register & draw a widget container with offset + scale
+  // Per-widget stagger offsets for broadcast entrance choreography
+  const WIDGET_STAGGER_SEC: Record<WidgetKey, number> = {
+    speed: 0.0,
+    power: 0.05,
+    hr: 0.09,
+    cadence: 0.12,
+    elevation: 0.14,
+    map: 0.16,
+    poweredBy: 0.18,
+    proStrip: 0.2,
+    location: 0.22,
+    lap: 0.22,
+    ghost: 0.24,
+    segment: 0.1,
+    leaderboard: 0.2,
+    sponsor: 0.15,
+  };
+
+  // Helper to register & draw a widget container with offset, scale, and smooth fade + slide transitions
   const placeWidget = (
     key: WidgetKey,
     baseX: number,
@@ -575,16 +698,81 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
     drawFn: (rx: number, ry: number, rw: number, rh: number) => void
   ) => {
     const cfg = wOff(key);
-    if (!cfg.visible) return;
+    const liveVis =
+      !isExporting && widgetTransitions && typeof widgetTransitions[key] === 'number'
+        ? Math.max(0, Math.min(1, widgetTransitions[key]!))
+        : cfg.visible
+          ? 1
+          : 0;
+
+    if (liveVis <= 0.008) return;
+
+    // Staggered broadcast reveal on ride start (0s..0.75s) + optional gentle exit before end card
+    const stagger = WIDGET_STAGGER_SEC[key] ?? 0.1;
+    const enterDur = 0.36;
+    const enterRaw =
+      timelineSec < 1.2
+        ? Math.max(0, Math.min(1, (timelineSec - stagger) / enterDur))
+        : 1;
+    const exitRaw =
+      typeof totalDurationSec === 'number' &&
+      totalDurationSec > 2.4 &&
+      timelineSec > totalDurationSec - 0.32
+        ? Math.max(0, Math.min(1, (totalDurationSec - timelineSec) / 0.32))
+        : 1;
+
+    // Combine live visibility toggle progress, timeline entrance/exit, and HUD fade ranges
+    const rawProgress = liveVis * enterRaw * exitRaw;
+    if (rawProgress <= 0.008) return;
+
+    // Ease-out cubic for silky deceleration into resting stage coordinates
+    const eased = 1 - Math.pow(1 - Math.max(0, Math.min(1, rawProgress)), 3);
+    const fadeSlideFactor = 1 - Math.pow(1 - Math.max(0, Math.min(1, evaluated.hudFadeAlpha)), 3);
+    const motion = Math.min(eased, fadeSlideFactor);
+    const inv = 1 - motion;
+
     const rw = baseW * cfg.scale;
     const rh = baseH * cfg.scale;
     const margin = Math.round(4 * u);
     const rx = Math.max(margin, Math.min(width - rw - margin, baseX + cfg.dx * width));
     const ry = Math.max(margin, Math.min(height - rh - margin, baseY + cfg.dy * height));
-    drawFn(rx, ry, rw, rh);
-    hitBoxes.push({ kind: 'widget', id: key, x: rx, y: ry, w: rw, h: rh });
 
-    if (!isExporting && selectedItem?.kind === 'widget' && selectedItem.id === key) {
+    // Directional slide vector away from nearest stage edge
+    const centerX = rx + rw / 2;
+    const centerY = ry + rh / 2;
+    let slideX = 0;
+    let slideY = 0;
+    if (centerY >= height * 0.6) {
+      slideY = 22 * u * inv;
+    } else if (centerY <= height * 0.35) {
+      slideY = -18 * u * inv;
+    }
+    if (centerX <= width * 0.32) {
+      slideX = -18 * u * inv;
+    } else if (centerX >= width * 0.68) {
+      slideX = 18 * u * inv;
+    }
+    if (slideX === 0 && slideY === 0) {
+      slideY = 16 * u * inv;
+    }
+
+    const animScale = 0.96 + 0.04 * motion;
+
+    ctx.save();
+    ctx.globalAlpha *= eased;
+    if (inv > 0.002) {
+      ctx.translate(centerX + slideX, centerY + slideY);
+      ctx.scale(animScale, animScale);
+      ctx.translate(-centerX, -centerY);
+    }
+    drawFn(rx, ry, rw, rh);
+    ctx.restore();
+
+    if (cfg.visible) {
+      hitBoxes.push({ kind: 'widget', id: key, x: rx, y: ry, w: rw, h: rh });
+    }
+
+    if (!isExporting && cfg.visible && selectedItem?.kind === 'widget' && selectedItem.id === key) {
       ctx.save();
       ctx.strokeStyle = '#38BDF8';
       ctx.lineWidth = Math.max(1.5, 1.5 * u);
@@ -2380,7 +2568,7 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
     !customStyle && (sid === 21 || sid === 22 || sid === 23 || sid === 25)
       ? height - bottomSafe - 96 * u
       : topLeftOccupied
-      ? topSafe + (sid === 59 || sid === 75 ? 62 * u : 38 * u)
+      ? topSafe + (sid === 59 ? 54 * u : sid === 75 ? 60 * u : 38 * u)
       : topSafe;
 
   // Lap & Interval Split Widget
@@ -2442,7 +2630,7 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
   const isVelongHudActive =
     !customStyle && ((sid >= 56 && sid <= 60) || (sid >= 76 && sid <= 80));
   if (isVelongHudActive || hud.mapLayer === 'velong-club-edition') {
-    const pbW = Math.round(218 * u);
+    const pbW = Math.round(204 * u);
     const pbH = Math.round(30 * u);
     const pbX = isVertical ? Math.round((width - pbW) / 2) : pad;
     const pbY = isVertical ? topSafe + 4 * u : topStackY;
@@ -2630,15 +2818,15 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
 
         let textStartX = popX + 14 * u;
         if (activePopup.showFtLogo) {
-          const plateW = Math.round(108 * u);
-          const plateH = Math.round(36 * u);
+          const plateW = Math.round(104 * u);
+          const plateH = Math.round(38 * u);
           const plateY = popY + (rh - plateH) / 2 + 1.5 * u;
           ctx.fillStyle = '#FFFFFF';
           ctx.beginPath();
           ctx.roundRect(popX + 10 * u, plateY, plateW, plateH, 6 * u);
           ctx.fill();
-          drawFtLogo(ctx, popX + 14 * u, plateY + 3 * u, plateW - 8 * u, plateH - 6 * u);
-          textStartX = popX + plateW + 20 * u;
+          drawFtLogo(ctx, popX + 13 * u, plateY + 2.5 * u, plateW - 6 * u, plateH - 5 * u);
+          textStartX = popX + plateW + 18 * u;
         }
 
         ctx.textAlign = 'left';
@@ -2671,10 +2859,41 @@ export function renderHudLayer(params: RenderHudParams): StageHitBox[] {
   if (v2Visible) {
     for (const tracker of riderTrackers) {
       if (timelineSec < tracker.startTimeSec || timelineSec > tracker.endTimeSec) continue;
-      const pos = interpolateTrackerPosition(tracker, timelineSec);
+      const pos = interpolateTrackerPosition(tracker, timelineSec, evaluated.sample.speedKph);
       const px = pos.x * width;
       const py = pos.y * height;
       const lineLen = tracker.pointerLength * u;
+
+      // Render smooth Bezier motion trajectory preview on stage when this tracker is selected
+      if (!isExporting && selectedItem?.kind === 'tracker' && selectedItem.id === tracker.id && tracker.keyframes.length >= 2) {
+        const sortedKfs = [...tracker.keyframes].sort((a, b) => a.timeSec - b.timeSec);
+        const t0 = sortedKfs[0].timeSec;
+        const t1 = sortedKfs[sortedKfs.length - 1].timeSec;
+        const steps = Math.min(90, Math.max(24, sortedKfs.length * 10));
+        ctx.save();
+        ctx.beginPath();
+        for (let sIdx = 0; sIdx <= steps; sIdx++) {
+          const st = t0 + ((t1 - t0) * sIdx) / steps;
+          const pt = interpolateTrackerPosition(tracker, st, evaluated.sample.speedKph);
+          if (sIdx === 0) ctx.moveTo(pt.x * width, pt.y * height);
+          else ctx.lineTo(pt.x * width, pt.y * height);
+        }
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+        ctx.lineWidth = Math.max(1.5, 1.8 * u);
+        ctx.setLineDash([5 * u, 4 * u]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (const kf of sortedKfs) {
+          ctx.beginPath();
+          ctx.arc(kf.x * width, kf.y * height, 3.2 * u, 0, Math.PI * 2);
+          ctx.fillStyle = '#38BDF8';
+          ctx.fill();
+          ctx.strokeStyle = '#0B0D12';
+          ctx.lineWidth = 1.1 * u;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       const labelText = tracker.showLiveMetrics
         ? `${tracker.riderName}  ·  ${spd.val} ${spd.unit.toLowerCase()}`
@@ -2926,10 +3145,10 @@ export function renderOutroCard(
   ctx.fillStyle = `rgba(10, 13, 20, ${0.82 * ease})`;
   ctx.fillRect(0, 0, width, height);
 
-  const cardW = Math.min(width * 0.88, (isVertical ? 500 : 660) * u);
+  const cardW = Math.min(width * 0.88, (isVertical ? 500 : 680) * u);
   const cardH = Math.min(
-    height * 0.84,
-    (showRouteMap ? (isVertical ? 540 : 458) : isVertical ? 380 : 310) * u
+    height * 0.88,
+    (showRouteMap ? (isVertical ? 566 : 490) : isVertical ? 380 : 310) * u
   );
   const cx = (width - cardW) / 2;
   const cy = (height - cardH) / 2 + (1 - ease) * 24 * u;
@@ -2987,7 +3206,7 @@ export function renderOutroCard(
 
   if (showRouteMap) {
     const mapW = cardW - 56 * u;
-    const mapH = (isVertical ? 156 : 158) * u;
+    const mapH = (isVertical ? 186 : 192) * u;
     drawAnimatedOutroRouteTrace(
       ctx,
       cx + 28 * u,
@@ -2998,7 +3217,7 @@ export function renderOutroCard(
       { ...hud, accentColor: primary },
       progress01
     );
-    cursorY += mapH + 18 * u;
+    cursorY += mapH + 16 * u;
   } else {
     cursorY += 10 * u;
   }
@@ -3291,11 +3510,11 @@ export function renderMostValuableRiderCard(
   // Footer: Official Sponsor Plate (FT Cycle Care) + Customizable Tagline
   const footY = cy + cardH - 46 * u;
   if (mvr.showSponsorPlate !== false) {
-    ctx.fillStyle = 'rgba(255,255,255,0.94)';
+    ctx.fillStyle = '#FFFFFF';
     ctx.beginPath();
-    ctx.roundRect(cx + 24 * u, footY, 134 * u, 30 * u, 6 * u);
+    ctx.roundRect(cx + 24 * u, footY - 1 * u, 112 * u, 32 * u, 6 * u);
     ctx.fill();
-    drawFtLogo(ctx, cx + 30 * u, footY + 3 * u, 122 * u, 24 * u);
+    drawFtLogo(ctx, cx + 28 * u, footY + 1.5 * u, 104 * u, 27 * u);
   }
 
   ctx.textAlign = mvr.showSponsorPlate !== false ? 'right' : 'center';
@@ -3312,7 +3531,9 @@ export function renderMostValuableRiderCard(
 }
 
 /**
- * Animated 4K Peloton Roll-Call Intro Slate — plays cleanly BEFORE the main ride footage
+ * Animated 4K Velong Community Intro — plays cleanly BEFORE the main ride footage.
+ * Default 'velong-hype' style syncs spinning 72T carbon freewheel hub visuals, shockwave drop,
+ * aero speed streaks, live GPS route trace, and peloton roll-call with the synthesized freewheel + drop beat.
  */
 export function renderIntroSlateCard(
   ctx: CanvasRenderingContext2D,
@@ -3323,17 +3544,752 @@ export function renderIntroSlateCard(
   intro: IntroSlateConfig,
   progress01: number
 ) {
-  const easeIn = 1 - Math.pow(1 - Math.min(1, progress01 * 3.2), 3);
-  const fadeOut = progress01 > 0.84 ? Math.max(0, 1 - (progress01 - 0.84) / 0.16) : 1;
-  const alpha = easeIn * fadeOut;
+  const isClassic = intro.style === 'peloton-classic';
+  const p = Math.max(0, Math.min(1, progress01));
   const u = Math.min(width, height) / 720;
   const isVertical = height > width;
+  const dist = fmtDist(ride.summary.totalDistanceKm, hud.units);
+  const gain = fmtEle(ride.summary.totalElevationGainM, hud.units);
+  const fullRoster =
+    intro.roster && intro.roster.length > 0 ? intro.roster.slice(0, 12) : ['VELONG PELOTON'];
+
+  if (!isClassic) {
+    // =========================================================================
+    // VELONG COMMUNITY 7-SECOND 3-ACT HIT INTRO ('velong-hype')
+    // Act 1 (0 .. dropP):     72T Freewheel Spin-Up, Ratchet Sparks & Tension Build
+    // Act 2 (dropP .. rosterP): EXPLOSIVE DROP — Hero Title Slam & Live GPS Route Ignition
+    // Act 3 (rosterP .. 1.0):   PELOTON ROSTER ROLL-CALL (up to 12 riders, Lead Rider #1)
+    // =========================================================================
+    const durSec = Math.max(2, intro.durationSec || 7);
+    const { dropP, rosterP, dropSec } = getVelongIntroMilestones(durSec);
+    const preDrop = Math.min(1, p / dropP);
+    const act2T =
+      p >= dropP ? Math.min(1, (p - dropP) / Math.max(0.05, rosterP - dropP)) : 0;
+    const act3T =
+      p >= rosterP ? Math.min(1, (p - rosterP) / Math.max(0.05, 1 - rosterP)) : 0;
+    const postDrop = p >= dropP ? Math.min(1, (p - dropP) / (1 - dropP)) : 0;
+
+    const easeIn = 1 - Math.pow(1 - Math.min(1, p * 5.2), 3);
+    const fadeOut = p > 0.91 ? Math.max(0, 1 - (p - 0.91) / 0.09) : 1;
+    const alpha = easeIn * fadeOut;
+
+    // 128 BPM kick-synced beat pulse after drop
+    const elapsedSec = p * durSec;
+    const beatDur = 60 / 128;
+    const beatPhase =
+      elapsedSec >= dropSec ? ((elapsedSec - dropSec) % beatDur) / beatDur : 1;
+    const beatPulse = elapsedSec >= dropSec ? Math.pow(1 - beatPhase, 3.0) : 0;
+
+    // Camera impact shake right on the Drop (dropP) and Roster Slam (rosterP)
+    let shakeX = 0;
+    let shakeY = 0;
+    if (p >= dropP && p < dropP + 0.065) {
+      const st = (p - dropP) / 0.065;
+      const amp = (1 - st) * (1 - st) * 14 * u;
+      shakeX = Math.sin(st * 58) * amp;
+      shakeY = Math.cos(st * 47) * amp * 0.72;
+    } else if (p >= rosterP && p < rosterP + 0.045) {
+      const st = (p - rosterP) / 0.045;
+      const amp = (1 - st) * (1 - st) * 8 * u;
+      shakeX = Math.sin(st * 48) * amp;
+      shakeY = Math.cos(st * 41) * amp * 0.65;
+    }
+
+    const hubAngle =
+      Math.pow(preDrop, 2.35) * Math.PI * 6.4 + postDrop * Math.PI * 16.0;
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.translate(shakeX, shakeY);
+
+    // 1. Deep Carbon-Asphalt Cinema Backdrop
+    const bg = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.45,
+      20 * u,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.82
+    );
+    bg.addColorStop(0, p >= dropP ? '#142238' : '#0B1322');
+    bg.addColorStop(0.52, '#070B13');
+    bg.addColorStop(1, '#020408');
+    ctx.fillStyle = bg;
+    ctx.fillRect(-30, -30, width + 60, height + 60);
+
+    // Dual Velong Orange & Royal Cobalt volumetric stadium spotlights pumping on 128 BPM kick
+    ctx.save();
+    const beamBoost = (p >= dropP ? 0.28 : 0.16) + 0.22 * beatPulse;
+    ctx.globalAlpha = beamBoost * alpha;
+    const beamL = ctx.createRadialGradient(
+      width * 0.16,
+      height * 0.18,
+      0,
+      width * 0.16,
+      height * 0.18,
+      width * 0.58
+    );
+    beamL.addColorStop(0, VELONG_ORANGE);
+    beamL.addColorStop(1, 'rgba(229,115,27,0)');
+    ctx.fillStyle = beamL;
+    ctx.fillRect(0, 0, width, height);
+
+    const beamR = ctx.createRadialGradient(
+      width * 0.84,
+      height * 0.82,
+      0,
+      width * 0.84,
+      height * 0.82,
+      width * 0.58
+    );
+    beamR.addColorStop(0, VELONG_BLUE);
+    beamR.addColorStop(1, 'rgba(12,116,188,0)');
+    ctx.fillStyle = beamR;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+
+    // Subtle carbon diagonal weave / broadcast scanlines
+    ctx.save();
+    ctx.globalAlpha = 0.055 * alpha;
+    ctx.fillStyle = '#FFFFFF';
+    for (let sy = 0; sy < height; sy += Math.max(4, Math.round(6 * u))) {
+      ctx.fillRect(0, sy, width, 1);
+    }
+    ctx.restore();
+
+    // 2. Mechanical 72T Carbon Freewheel Hub & Deep-Section Aero Wheel Centerpiece
+    const hubCx = width * 0.5;
+    const hubCy = p < dropP ? height * 0.45 : height * 0.48;
+    const hubScale =
+      p < dropP
+        ? 0.68 + 0.38 * (1 - Math.pow(1 - preDrop, 2.4))
+        : 1.18 + beatPulse * 0.065;
+    const wheelR = (isVertical ? 196 : 238) * u * hubScale;
+
+    ctx.save();
+    ctx.translate(hubCx, hubCy);
+    ctx.globalAlpha = (p < dropP ? 0.94 : p < rosterP ? 0.24 + beatPulse * 0.14 : 0.16 + beatPulse * 0.09) * alpha;
+
+    // Outer deep-section carbon rim
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 11 * u;
+    ctx.beginPath();
+    ctx.arc(0, 0, wheelR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Dual racing rim light arcs (Velong Orange & Cobalt)
+    ctx.lineCap = 'round';
+    ctx.shadowColor = VELONG_ORANGE;
+    ctx.shadowBlur = 14 * u;
+    ctx.strokeStyle = VELONG_ORANGE;
+    ctx.lineWidth = 5.5 * u;
+    ctx.beginPath();
+    ctx.arc(0, 0, wheelR, hubAngle, hubAngle + Math.PI * 0.52);
+    ctx.stroke();
+
+    ctx.shadowColor = VELONG_BLUE;
+    ctx.strokeStyle = VELONG_BLUE;
+    ctx.beginPath();
+    ctx.arc(0, 0, wheelR, hubAngle + Math.PI, hubAngle + Math.PI * 1.52);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 16 Bladed Aero Spokes
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.26)';
+    ctx.lineWidth = 1.5 * u;
+    for (let i = 0; i < 16; i++) {
+      const a = hubAngle + (i * Math.PI * 2) / 16;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * wheelR * 0.28, Math.sin(a) * wheelR * 0.28);
+      ctx.lineTo(Math.cos(a) * (wheelR - 7 * u), Math.sin(a) * (wheelR - 7 * u));
+      ctx.stroke();
+    }
+
+    // Machined 36-Tooth Star-Ratchet Freewheel Ring
+    const ratchetR = wheelR * 0.35;
+    const teeth = 36;
+    ctx.beginPath();
+    for (let i = 0; i < teeth; i++) {
+      const a0 = -hubAngle * 1.7 + (i * Math.PI * 2) / teeth;
+      const a1 = a0 + ((Math.PI * 2) / teeth) * 0.46;
+      const rOut = ratchetR + 7 * u;
+      const rIn = ratchetR - 3.2 * u;
+      if (i === 0) ctx.moveTo(Math.cos(a0) * rIn, Math.sin(a0) * rIn);
+      else ctx.lineTo(Math.cos(a0) * rIn, Math.sin(a0) * rIn);
+      ctx.lineTo(Math.cos(a1) * rOut, Math.sin(a1) * rOut);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = VELONG_ORANGE;
+    ctx.lineWidth = 2.4 * u;
+    ctx.stroke();
+
+    // Electric tangential sparks flying off the freewheel ratchet during Act 1 spin-up
+    if (p < dropP && preDrop > 0.25) {
+      const sparkAlpha = Math.min(1, (preDrop - 0.25) / 0.45);
+      ctx.save();
+      ctx.globalAlpha = sparkAlpha * 0.85 * alpha;
+      for (let s = 0; s < 14; s++) {
+        const seedA = hubAngle * 1.4 + s * 1.37;
+        const burst = ((preDrop * 4.5 + s * 0.23) % 1);
+        const rStart = ratchetR + burst * wheelR * 0.58;
+        const rEnd = rStart + (12 + (s % 4) * 8) * u;
+        ctx.strokeStyle = s % 3 === 0 ? '#FFFFFF' : s % 2 === 0 ? VELONG_ORANGE : '#38BDF8';
+        ctx.lineWidth = (1.6 - burst * 0.9) * u;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(seedA) * rStart, Math.sin(seedA) * rStart);
+        ctx.lineTo(Math.cos(seedA + 0.08) * rEnd, Math.sin(seedA + 0.08) * rEnd);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Inner CNC Hub Flange
+    ctx.beginPath();
+    ctx.arc(0, 0, ratchetR * 0.72, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(7, 11, 19, 0.94)';
+    ctx.fill();
+    ctx.strokeStyle = VELONG_BLUE;
+    ctx.lineWidth = 2.6 * u;
+    ctx.stroke();
+    ctx.restore();
+
+    // Helper: Blinding Anamorphic Horizontal Lens Flare Slash
+    const drawAnamorphicFlare = (intensity: number, fy: number, tint: string) => {
+      if (intensity <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, intensity) * alpha;
+      const flareH = (4 + intensity * 18) * u;
+      const fg = ctx.createLinearGradient(0, fy, width, fy);
+      fg.addColorStop(0, 'rgba(255,255,255,0)');
+      fg.addColorStop(0.25, tint);
+      fg.addColorStop(0.5, '#FFFFFF');
+      fg.addColorStop(0.75, tint);
+      fg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = fg;
+      ctx.fillRect(0, fy - flareH / 2, width, flareH);
+
+      const core = ctx.createRadialGradient(width * 0.5, fy, 0, width * 0.5, fy, width * 0.36 * intensity);
+      core.addColorStop(0, 'rgba(255,255,255,0.92)');
+      core.addColorStop(0.35, `${tint}99`);
+      core.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = core;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    };
+
+    // Blazing Aero Velocity Streaks slashing across the stage after the drop
+    if (p >= dropP) {
+      ctx.save();
+      ctx.globalAlpha = (0.38 + beatPulse * 0.16) * alpha;
+      for (let i = 0; i < 18; i++) {
+        const laneY = (((i * 79 + 31) % 100) / 100) * height;
+        const speedMult = 1.3 + (i % 4) * 0.65;
+        const streakLen = (120 + (i % 5) * 78) * u;
+        const travel = ((postDrop * speedMult * 2.8 + i * 0.17) % 1.4) - 0.18;
+        const sx = travel * width;
+        const grad = ctx.createLinearGradient(sx - streakLen, laneY, sx, laneY);
+        const col = i % 3 === 0 ? '#FFFFFF' : i % 2 === 0 ? VELONG_ORANGE : VELONG_BLUE;
+        grad.addColorStop(0, 'rgba(0,0,0,0)');
+        grad.addColorStop(1, col);
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = (1.5 + (i % 3) * 1.15) * u;
+        ctx.beginPath();
+        ctx.moveTo(sx - streakLen, laneY);
+        ctx.lineTo(sx, laneY);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // ACT 1 (0 .. dropP): 72T FREEWHEEL IGNITION & VELONG CREST LOCK-IN
+    // =========================================================================
+    if (p < dropP) {
+      const logoZoom = 0.72 + 0.36 * (1 - Math.pow(1 - preDrop, 2.8));
+      const lw = 158 * u * logoZoom;
+      const lh = 100 * u * logoZoom;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.shadowColor = VELONG_ORANGE;
+      ctx.shadowBlur = (20 + preDrop * 34) * u;
+      drawVelongLogo(ctx, hubCx - lw / 2, hubCy - lh / 2, lw, lh);
+      ctx.restore();
+
+      // Kinetic hype callout above hub ("VELONG COMMUNITY" -> "72T ENGAGED" -> "DROP IN")
+      const hypeWord =
+        preDrop < 0.38
+          ? 'VELONG COMMUNITY PRESENTS'
+          : preDrop < 0.74
+            ? '72T FREEWHEEL ENGAGED'
+            : 'PELOTON FULL GAS';
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = preDrop >= 0.74 ? '#FFFFFF' : '#CBD5E1';
+      ctx.font = `900 ${Math.round((preDrop >= 0.74 ? 17 : 13.5) * u)}px "JetBrains Mono", monospace`;
+      ctx.fillText(hypeWord, hubCx, hubCy - wheelR * 0.62 - 22 * u);
+
+      // Live RPM Counter & Glowing Charge Bar
+      const meterY = hubCy + wheelR * 0.62 + 22 * u;
+      const rpm = Math.round(180 + Math.pow(preDrop, 1.4) * 900);
+      ctx.fillStyle = VELONG_ORANGE;
+      ctx.font = `900 ${Math.round(14 * u)}px "JetBrains Mono", monospace`;
+      ctx.fillText(
+        `FREEWHEEL SPIN-UP  ·  ${rpm} RPM  ·  ${fullRoster.length} RIDER${fullRoster.length === 1 ? '' : 'S'} READY`,
+        hubCx,
+        meterY
+      );
+
+      const barW = Math.min(width * 0.58, 390 * u);
+      const barH = 6 * u;
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.beginPath();
+      ctx.roundRect(hubCx - barW / 2, meterY + 18 * u, barW, barH, 3 * u);
+      ctx.fill();
+
+      const chargeGrad = ctx.createLinearGradient(hubCx - barW / 2, 0, hubCx + barW / 2, 0);
+      chargeGrad.addColorStop(0, VELONG_ORANGE);
+      chargeGrad.addColorStop(0.65, '#F59E0B');
+      chargeGrad.addColorStop(1, VELONG_BLUE);
+      ctx.fillStyle = chargeGrad;
+      ctx.shadowColor = VELONG_ORANGE;
+      ctx.shadowBlur = 12 * u;
+      ctx.beginPath();
+      ctx.roundRect(hubCx - barW / 2, meterY + 18 * u, barW * preDrop, barH, 3 * u);
+      ctx.fill();
+      ctx.restore();
+
+      // Pre-drop white flash ramp in final 0.08s
+      if (preDrop > 0.92) {
+        const preFlash = (preDrop - 0.92) / 0.08;
+        drawAnamorphicFlare(preFlash * 0.65, hubCy, VELONG_ORANGE);
+      }
+    }
+
+    // =========================================================================
+    // ACT 2 (dropP .. rosterP): EXPLOSIVE TITLE SLAM + LIVE GPS ROUTE IGNITION
+    // =========================================================================
+    else if (p < rosterP) {
+      // Expanding dual shockwave rings on the Drop
+      const shockT = Math.min(1, act2T / 0.42);
+      if (shockT < 1) {
+        ctx.save();
+        const r1 = (60 + shockT * Math.max(width, height) * 0.85) * u;
+        ctx.globalAlpha = (1 - shockT) * 0.78 * alpha;
+        ctx.strokeStyle = shockT < 0.35 ? '#FFFFFF' : VELONG_ORANGE;
+        ctx.lineWidth = (1 - shockT) * 16 * u;
+        ctx.beginPath();
+        ctx.arc(hubCx, hubCy, r1, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const r2 = (30 + shockT * Math.max(width, height) * 0.56) * u;
+        ctx.strokeStyle = VELONG_BLUE;
+        ctx.lineWidth = (1 - shockT) * 8 * u;
+        ctx.beginPath();
+        ctx.arc(hubCx, hubCy, r2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const slamEase = 1 - Math.pow(1 - Math.min(1, act2T * 4.5), 3);
+      const act2Exit = act2T > 0.86 ? Math.max(0, 1 - (act2T - 0.86) / 0.14) : 1;
+      const slamScale = 1.16 - 0.16 * slamEase + beatPulse * 0.014;
+
+      ctx.save();
+      ctx.globalAlpha = alpha * act2Exit;
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(slamScale, slamScale);
+      ctx.translate(-width / 2, -height / 2);
+
+      // Massive Center-Stage Title Lockup
+      const titleY = height * (isVertical ? 0.185 : 0.17);
+      const lw = 70 * u;
+      const lh = 45 * u;
+      drawVelongLogo(ctx, width * 0.5 - lw / 2, titleY - 54 * u, lw, lh);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = VELONG_ORANGE;
+      ctx.font = `900 ${Math.round(13.5 * u)}px "JetBrains Mono", monospace`;
+      ctx.fillText(
+        (intro.dateLabel || 'VELONG COMMUNITY · OFFICIAL RIDE FILM').toUpperCase(),
+        width * 0.5,
+        titleY + 6 * u
+      );
+
+      // Giant Hero Ride Title with Metallic Gradient + Neon Impact Glow
+      const titleText = (intro.rideTitle || ride.name.replace(/_/g, ' ')).toUpperCase();
+      const maxTitleW = width * 0.86;
+      let titleFontPx = Math.round((isVertical ? 46 : 68) * u);
+      ctx.font = `900 ${titleFontPx}px "Barlow Condensed", sans-serif`;
+      while (ctx.measureText(titleText).width > maxTitleW && titleFontPx > 24 * u) {
+        titleFontPx -= 2;
+        ctx.font = `900 ${titleFontPx}px "Barlow Condensed", sans-serif`;
+      }
+      ctx.save();
+      ctx.shadowColor = 'rgba(229,115,27,0.55)';
+      ctx.shadowBlur = 24 * u;
+      const titleGrad = ctx.createLinearGradient(0, titleY + 24 * u, 0, titleY + 90 * u);
+      titleGrad.addColorStop(0, '#FFFFFF');
+      titleGrad.addColorStop(0.65, '#F8FAFC');
+      titleGrad.addColorStop(1, '#CBD5E1');
+      ctx.fillStyle = titleGrad;
+      ctx.fillText(titleText, width * 0.5, titleY + 52 * u);
+      ctx.restore();
+
+      // Animated Dual Orange/Blue Laser Underline
+      const lineW = Math.min(width * 0.62, 520 * u) * slamEase;
+      const lineGrad = ctx.createLinearGradient(width * 0.5 - lineW / 2, 0, width * 0.5 + lineW / 2, 0);
+      lineGrad.addColorStop(0, 'rgba(229,115,27,0)');
+      lineGrad.addColorStop(0.25, VELONG_ORANGE);
+      lineGrad.addColorStop(0.5, '#FFFFFF');
+      lineGrad.addColorStop(0.75, VELONG_BLUE);
+      lineGrad.addColorStop(1, 'rgba(12,116,188,0)');
+      ctx.fillStyle = lineGrad;
+      ctx.fillRect(width * 0.5 - lineW / 2, titleY + 86 * u, lineW, 3.5 * u);
+
+      // Hero Stat Badges Row
+      const statY = titleY + 114 * u;
+      const stats = [
+        intro.routeLabel || `${dist.val} ${dist.unit} · +${gain.val} ${gain.unit}`,
+        intro.weatherLabel || `AVG ${Math.round(ride.summary.avgPowerW)}W`,
+        `${fullRoster.length} RIDER PELOTON`,
+      ];
+      ctx.font = `800 ${Math.round(11.5 * u)}px "Plus Jakarta Sans", sans-serif`;
+      const pillWidths = stats.map((st) => ctx.measureText(st.toUpperCase()).width + 26 * u);
+      const totalPillsW = pillWidths.reduce((a, b) => a + b, 0) + 12 * u * (stats.length - 1);
+      let sx = width * 0.5 - Math.min(width * 0.9, totalPillsW) / 2;
+      stats.forEach((st, idx) => {
+        const pw = pillWidths[idx];
+        if (sx + pw > width * 0.96) return;
+        ctx.fillStyle =
+          idx === 0
+            ? 'rgba(229,115,27,0.26)'
+            : idx === 1
+              ? 'rgba(12,116,188,0.28)'
+              : 'rgba(255,255,255,0.10)';
+        ctx.beginPath();
+        ctx.roundRect(sx, statY - 14 * u, pw, 28 * u, 6 * u);
+        ctx.fill();
+        ctx.strokeStyle =
+          idx === 0 ? VELONG_ORANGE : idx === 1 ? VELONG_BLUE : 'rgba(255,255,255,0.26)';
+        ctx.lineWidth = Math.max(1, 1.2 * u);
+        ctx.stroke();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'center';
+        ctx.fillText(st.toUpperCase(), sx + pw / 2, statY);
+        sx += pw + 12 * u;
+      });
+
+      // Full-Width Detailed Ride Map & Glowing GPS Route Ignition Panel
+      const traceW = Math.min(width * 0.88, (isVertical ? 520 : 840) * u);
+      const traceH = isVertical ? 224 * u : 216 * u;
+      const traceX = (width - traceW) / 2;
+      const traceY = statY + 28 * u;
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = 24 * u;
+      ctx.fillStyle = 'rgba(7, 11, 20, 0.82)';
+      ctx.beginPath();
+      ctx.roundRect(traceX, traceY, traceW, traceH, 14 * u);
+      ctx.fill();
+      ctx.restore();
+
+      drawAnimatedOutroRouteTrace(
+        ctx,
+        traceX + 5 * u,
+        traceY + 5 * u,
+        traceW - 10 * u,
+        traceH - 10 * u,
+        ride,
+        { ...hud, accentColor: VELONG_ORANGE },
+        Math.min(1, act2T * 1.35)
+      );
+      ctx.restore();
+
+      // Explosive Anamorphic Flare Slash right at the Drop!
+      if (act2T < 0.28) {
+        drawAnamorphicFlare((1 - act2T / 0.28) * 0.95, titleY + 52 * u, VELONG_ORANGE);
+      }
+    }
+
+    // =========================================================================
+    // ACT 3 (rosterP .. 1.0): PELOTON ROSTER ROLL-CALL (UP TO 12 RIDERS!)
+    // =========================================================================
+    else {
+      const cardEase = 1 - Math.pow(1 - Math.min(1, act3T * 4.5), 3);
+      const cardW = Math.min(width * 0.9, (isVertical ? 530 : 880) * u);
+      const cardH = Math.min(height * 0.82, (isVertical ? 635 : 495) * u);
+      const cx = (width - cardW) / 2;
+      const cy = (height - cardH) / 2;
+
+      // Launch zoom-through right at the end (p > 0.91)
+      const launchZoom = p > 0.91 ? 1 + ((p - 0.91) / 0.09) * 0.08 : 1;
+      const entryScale = (1.06 - 0.06 * cardEase + beatPulse * 0.008) * launchZoom;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(entryScale, entryScale);
+      ctx.translate(-width / 2, -height / 2);
+
+      // Carbon Broadcast Roster Frame
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.78)';
+      ctx.shadowBlur = 40 * u;
+      ctx.shadowOffsetY = 14 * u;
+      ctx.beginPath();
+      ctx.roundRect(cx, cy, cardW, cardH, 18 * u);
+      ctx.fillStyle = 'rgba(8, 12, 22, 0.90)';
+      ctx.fill();
+      ctx.restore();
+
+      const borderGrad = ctx.createLinearGradient(cx, cy, cx + cardW, cy + cardH);
+      borderGrad.addColorStop(0, VELONG_ORANGE);
+      borderGrad.addColorStop(0.5, 'rgba(255,255,255,0.30)');
+      borderGrad.addColorStop(1, VELONG_BLUE);
+      ctx.strokeStyle = borderGrad;
+      ctx.lineWidth = Math.max(1.6, 2.2 * u);
+      ctx.beginPath();
+      ctx.roundRect(cx, cy, cardW, cardH, 18 * u);
+      ctx.stroke();
+
+      // Top Dual Racing Beam
+      const topBeam = ctx.createLinearGradient(cx, cy, cx + cardW, cy);
+      topBeam.addColorStop(0, VELONG_ORANGE);
+      topBeam.addColorStop(0.54, VELONG_ORANGE);
+      topBeam.addColorStop(0.55, VELONG_BLUE);
+      topBeam.addColorStop(1, VELONG_BLUE);
+      ctx.fillStyle = topBeam;
+      ctx.beginPath();
+      ctx.roundRect(cx, cy, cardW, 6.5 * u, [18 * u, 18 * u, 0, 0]);
+      ctx.fill();
+
+      // Compact Hero Header
+      const logoH = 44 * u;
+      const logoW = 64 * u;
+      drawVelongLogo(ctx, cx + 26 * u, cy + 22 * u, logoW, logoH);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = VELONG_ORANGE;
+      ctx.font = `900 ${Math.round(11 * u)}px "JetBrains Mono", monospace`;
+      ctx.fillText(
+        `VELONG STARTING PELOTON  ·  ${fullRoster.length} RIDER${fullRoster.length === 1 ? '' : 'S'} ON THE LINE`,
+        cx + 26 * u + logoW + 14 * u,
+        cy + 23 * u
+      );
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `900 ${Math.round((isVertical ? 26 : 36) * u)}px "Barlow Condensed", sans-serif`;
+      ctx.fillText(
+        (intro.rideTitle || ride.name.replace(/_/g, ' ')).toUpperCase(),
+        cx + 26 * u + logoW + 14 * u,
+        cy + 39 * u
+      );
+
+      // Divider below header
+      const headerBottomY = cy + 84 * u;
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 1 * u;
+      ctx.beginPath();
+      ctx.moveTo(cx + 26 * u, headerBottomY);
+      ctx.lineTo(cx + cardW - 26 * u, headerBottomY);
+      ctx.stroke();
+
+      // Responsive 1-to-12 Rider Broadcast Roll-Call Grid!
+      const gridTop = headerBottomY + 18 * u;
+      const footHeight = 64 * u;
+      const availH = Math.max(120 * u, cardH - (gridTop - cy) - footHeight);
+      const count = fullRoster.length;
+      const cols = isVertical
+        ? count <= 2
+          ? 1
+          : 2
+        : count <= 4
+          ? 2
+          : count <= 9
+            ? 3
+            : 4;
+      const rows = Math.max(1, Math.ceil(count / cols));
+      const colGap = 11 * u;
+      const rowGap = 10 * u;
+      const cellW = (cardW - 52 * u - colGap * (cols - 1)) / cols;
+      const cellH = Math.min(62 * u, Math.max(36 * u, (availH - rowGap * (rows - 1)) / rows));
+      const totalGridH = rows * cellH + (rows - 1) * rowGap;
+      const startY = gridTop + Math.max(0, (availH - totalGridH) * 0.42);
+
+      fullRoster.forEach((riderName, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const rx = cx + 26 * u + col * (cellW + colGap);
+        const ry = startY + row * (cellH + rowGap);
+        const stagger = i * Math.min(0.055, 0.34 / Math.max(1, count));
+        const itemT = Math.max(0, Math.min(1, (act3T - stagger) * 5.2));
+        const itemEase = 1 - Math.pow(1 - itemT, 3);
+        const slideOffset = (1 - itemEase) * 26 * u;
+        const isLead = i === 0;
+
+        ctx.save();
+        ctx.globalAlpha = alpha * itemEase;
+
+        // Rider Card Background
+        const cardBg = isLead ? 'rgba(229,115,27,0.18)' : 'rgba(255,255,255,0.065)';
+        ctx.fillStyle = cardBg;
+        ctx.beginPath();
+        ctx.roundRect(rx - slideOffset, ry, cellW, cellH, 8 * u);
+        ctx.fill();
+
+        ctx.strokeStyle = isLead ? VELONG_ORANGE : 'rgba(255,255,255,0.16)';
+        ctx.lineWidth = Math.max(1, (isLead ? 1.7 : 1.1) * u);
+        ctx.stroke();
+
+        // Team Accent Stripe
+        ctx.fillStyle = isLead ? VELONG_ORANGE : i % 2 === 0 ? VELONG_ORANGE : VELONG_BLUE;
+        ctx.fillRect(rx - slideOffset + 8 * u, ry + 8 * u, 4 * u, cellH - 16 * u);
+
+        // Rider Number ("01".."12")
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isLead ? '#FDBA74' : '#94A3B8';
+        ctx.font = `900 ${Math.round(11 * u)}px "JetBrains Mono", monospace`;
+        ctx.fillText(
+          String(i + 1).padStart(2, '0'),
+          rx - slideOffset + 19 * u,
+          ry + cellH / 2
+        );
+
+        // Lead Badge on Rider #1
+        let rightReserve = 10 * u;
+        if (isLead) {
+          const badgeW = 46 * u;
+          const badgeH = 19 * u;
+          const bx = rx - slideOffset + cellW - badgeW - 9 * u;
+          const by = ry + (cellH - badgeH) / 2;
+          ctx.fillStyle = VELONG_ORANGE;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, badgeW, badgeH, 4 * u);
+          ctx.fill();
+          ctx.fillStyle = '#080C16';
+          ctx.textAlign = 'center';
+          ctx.font = `900 ${Math.round(9.5 * u)}px "JetBrains Mono", monospace`;
+          ctx.fillText('LEAD', bx + badgeW / 2, by + badgeH / 2 + 0.5 * u);
+          rightReserve = badgeW + 18 * u;
+        }
+
+        // Bold Uppercase Rider Name (auto-fit inside card width)
+        const nameX = rx - slideOffset + 41 * u;
+        const maxNameW = Math.max(40 * u, cellW - 41 * u - rightReserve);
+        const upperName = riderName.toUpperCase();
+        let nameFont = Math.round((rows >= 4 ? 14 : 16.5) * u);
+        ctx.font = `900 ${nameFont}px "Barlow Condensed", sans-serif`;
+        while (ctx.measureText(upperName).width > maxNameW && nameFont > 10 * u) {
+          nameFont -= 1;
+          ctx.font = `900 ${nameFont}px "Barlow Condensed", sans-serif`;
+        }
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText(upperName, nameX, ry + cellH / 2);
+
+        ctx.restore();
+      });
+
+      // Tightly Spaced Co-Brand Footer: VELONG COMMUNITY | POWERED BY [BOLD FT LOGO]
+      const footMidY = cy + cardH - 29 * u;
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 1 * u;
+      ctx.beginPath();
+      ctx.moveTo(cx + 26 * u, footMidY - 22 * u);
+      ctx.lineTo(cx + cardW - 26 * u, footMidY - 22 * u);
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const brandStr = `VELONG COMMUNITY  ·  ${dist.val} ${dist.unit}  ·  +${gain.val} ${gain.unit}`;
+      ctx.fillStyle = '#E2E8F0';
+      ctx.font = `800 ${Math.round(10.5 * u)}px "JetBrains Mono", monospace`;
+      ctx.fillText(brandStr, cx + 26 * u, footMidY);
+
+      if (intro.showFtSponsor) {
+        const pbText = 'POWERED BY';
+        ctx.font = `800 ${Math.round(9.5 * u)}px "Plus Jakarta Sans", sans-serif`;
+        const pbW = ctx.measureText(pbText).width;
+        const plateW = 108 * u;
+        const plateH = 31 * u;
+        const plateX = cx + cardW - 26 * u - plateW;
+        const plateY = footMidY - plateH / 2;
+
+        ctx.fillStyle = '#CBD5E1';
+        ctx.fillText(pbText, plateX - pbW - 8 * u, footMidY);
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.roundRect(plateX, plateY, plateW, plateH, 6 * u);
+        ctx.fill();
+        drawFtLogo(ctx, plateX + 4 * u, plateY + 2 * u, plateW - 8 * u, plateH - 4 * u);
+      }
+
+      ctx.restore();
+
+      // Secondary Anamorphic Flare Slash when Roster slams in!
+      if (act3T < 0.2) {
+        drawAnamorphicFlare((1 - act3T / 0.2) * 0.72, headerBottomY, VELONG_BLUE);
+      }
+    }
+
+    // 4. Cinematic Anamorphic Letterbox Bars (slide open cleanly as intro launches into ride!)
+    const barOpen = p > 0.89 ? Math.min(1, (p - 0.89) / 0.11) : 0;
+    const barH = (isVertical ? 18 : 26) * u * (1 - barOpen * barOpen);
+    if (barH > 0.5) {
+      ctx.fillStyle = '#020306';
+      ctx.fillRect(-30, -30, width + 60, barH + 30);
+      ctx.fillRect(-30, height - barH, width + 60, barH + 30);
+    }
+
+    // Subtle broadcast corner viewfinder brackets
+    ctx.save();
+    ctx.globalAlpha = 0.36 * alpha;
+    ctx.strokeStyle = VELONG_ORANGE;
+    ctx.lineWidth = 2 * u;
+    const bPad = 24 * u;
+    const bLen = 22 * u;
+    ctx.beginPath();
+    ctx.moveTo(bPad, bPad + bLen);
+    ctx.lineTo(bPad, bPad);
+    ctx.lineTo(bPad + bLen, bPad);
+    ctx.moveTo(width - bPad - bLen, height - bPad);
+    ctx.lineTo(width - bPad, height - bPad);
+    ctx.lineTo(width - bPad, height - bPad - bLen);
+    ctx.stroke();
+
+    ctx.strokeStyle = VELONG_BLUE;
+    ctx.beginPath();
+    ctx.moveTo(width - bPad - bLen, bPad);
+    ctx.lineTo(width - bPad, bPad);
+    ctx.lineTo(width - bPad, bPad + bLen);
+    ctx.moveTo(bPad, height - bPad - bLen);
+    ctx.lineTo(bPad, height - bPad);
+    ctx.lineTo(bPad + bLen, height - bPad);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.restore();
+    return;
+  }
+
+  // =========================================================================
+  // CLASSIC PELOTON ROLL-CALL INTRO SLATE ('peloton-classic', supports up to 12 riders)
+  // =========================================================================
+  const easeIn = 1 - Math.pow(1 - Math.min(1, p * 3.2), 3);
+  const fadeOut = p > 0.86 ? Math.max(0, 1 - (p - 0.86) / 0.14) : 1;
+  const alpha = easeIn * fadeOut;
 
   ctx.save();
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // Rich Velong Midnight Carbon -> Cobalt Stadium Gradient Backdrop
   const bg = ctx.createLinearGradient(0, 0, width, height);
   bg.addColorStop(0, '#070B12');
   bg.addColorStop(0.52, '#0D1726');
@@ -3341,7 +4297,6 @@ export function renderIntroSlateCard(
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
-  // Dynamic diagonal Velong Orange & Cobalt light ribbons
   ctx.save();
   ctx.globalAlpha = 0.24 * alpha;
   const rad1 = ctx.createRadialGradient(width * 0.16, height * 0.18, 0, width * 0.16, height * 0.18, width * 0.48);
@@ -3357,14 +4312,13 @@ export function renderIntroSlateCard(
   ctx.fillRect(0, 0, width, height);
   ctx.restore();
 
-  const cardW = Math.min(width * 0.88, (isVertical ? 500 : 760) * u);
-  const cardH = Math.min(height * 0.82, (isVertical ? 590 : 450) * u);
+  const cardW = Math.min(width * 0.88, (isVertical ? 510 : 820) * u);
+  const cardH = Math.min(height * 0.86, (isVertical ? 620 : 495) * u);
   const cx = (width - cardW) / 2;
   const cy = (height - cardH) / 2 + (1 - easeIn) * 24 * u;
 
   ctx.globalAlpha = alpha;
 
-  // Main Glass Slate Container
   ctx.save();
   ctx.shadowColor = 'rgba(0,0,0,0.65)';
   ctx.shadowBlur = 32 * u;
@@ -3381,7 +4335,6 @@ export function renderIntroSlateCard(
   ctx.lineWidth = Math.max(1.2, 1.4 * u);
   ctx.stroke();
 
-  // Top Orange -> Cobalt Accent Beam
   const barGrad = ctx.createLinearGradient(cx, cy, cx + cardW, cy);
   barGrad.addColorStop(0, VELONG_ORANGE);
   barGrad.addColorStop(0.55, VELONG_ORANGE);
@@ -3392,10 +4345,9 @@ export function renderIntroSlateCard(
   ctx.roundRect(cx, cy, cardW, 5.5 * u, [18 * u, 18 * u, 0, 0]);
   ctx.fill();
 
-  // Velong Community Crest + Brand Header
   const logoH = 44 * u;
   const logoW = 64 * u;
-  drawVelongLogo(ctx, cx + 28 * u, cy + 26 * u, logoW, logoH);
+  drawVelongLogo(ctx, cx + 28 * u, cy + 24 * u, logoW, logoH);
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
@@ -3404,21 +4356,18 @@ export function renderIntroSlateCard(
   ctx.fillText(
     (intro.dateLabel || 'VELONG COMMUNITY · PELOTON ROLL-CALL').toUpperCase(),
     cx + 28 * u + logoW + 14 * u,
-    cy + 30 * u
+    cy + 27 * u
   );
 
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = `800 ${Math.round((isVertical ? 26 : 36) * u)}px "Barlow Condensed", sans-serif`;
+  ctx.font = `800 ${Math.round((isVertical ? 25 : 35) * u)}px "Barlow Condensed", sans-serif`;
   ctx.fillText(
     (intro.rideTitle || ride.name.replace(/_/g, ' ')).toUpperCase(),
     cx + 28 * u + logoW + 14 * u,
-    cy + 46 * u
+    cy + 43 * u
   );
 
-  // Route & Weather Pill Bar
-  const metaY = cy + 104 * u;
-  const dist = fmtDist(ride.summary.totalDistanceKm, hud.units);
-  const gain = fmtEle(ride.summary.totalElevationGainM, hud.units);
+  const metaY = cy + 96 * u;
   const pills = [
     intro.routeLabel || `${dist.val} ${dist.unit} · +${gain.val} ${gain.unit}`,
     intro.weatherLabel || 'CLEAR ROAD CONDITIONS',
@@ -3429,20 +4378,19 @@ export function renderIntroSlateCard(
     const tw = ctx.measureText(pText.toUpperCase()).width + 24 * u;
     ctx.fillStyle = idx === 0 ? 'rgba(229,115,27,0.18)' : 'rgba(12,116,188,0.20)';
     ctx.beginPath();
-    ctx.roundRect(pxCursor, metaY, tw, 28 * u, 6 * u);
+    ctx.roundRect(pxCursor, metaY, tw, 26 * u, 6 * u);
     ctx.fill();
     ctx.strokeStyle = idx === 0 ? `${VELONG_ORANGE}88` : `${VELONG_BLUE}88`;
     ctx.lineWidth = Math.max(1, 1.1 * u);
     ctx.stroke();
     ctx.fillStyle = '#F8FAFC';
     ctx.textBaseline = 'middle';
-    ctx.fillText(pText.toUpperCase(), pxCursor + 12 * u, metaY + 14 * u);
+    ctx.fillText(pText.toUpperCase(), pxCursor + 12 * u, metaY + 13 * u);
     pxCursor += tw + 10 * u;
   });
 
-  // Animated Route Preview Strip
-  const traceY = cy + 148 * u;
-  const traceH = isVertical ? 120 * u : 114 * u;
+  const traceY = cy + 132 * u;
+  const traceH = fullRoster.length > 6 ? 104 * u : isVertical ? 136 * u : 128 * u;
   drawAnimatedOutroRouteTrace(
     ctx,
     cx + 28 * u,
@@ -3451,58 +4399,61 @@ export function renderIntroSlateCard(
     traceH,
     ride,
     hud,
-    Math.min(1, progress01 * 1.45)
+    Math.min(1, p * 1.45)
   );
 
-  // Starting Peloton Roster Grid
-  const rosterY = traceY + traceH + 20 * u;
+  const rosterY = traceY + traceH + 14 * u;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillStyle = '#94A3B8';
   ctx.font = `800 ${Math.round(10 * u)}px "JetBrains Mono", monospace`;
-  ctx.fillText('STARTING PELOTON ROSTER', cx + 28 * u, rosterY);
+  ctx.fillText(`STARTING PELOTON ROSTER (${fullRoster.length})`, cx + 28 * u, rosterY);
 
-  const roster = intro.roster && intro.roster.length > 0 ? intro.roster.slice(0, 6) : ['M. ROSSI'];
-  const cols = isVertical ? 2 : Math.min(4, Math.max(2, roster.length));
-  const cellGap = 10 * u;
+  const cols = isVertical ? 2 : fullRoster.length <= 4 ? Math.max(2, fullRoster.length) : fullRoster.length <= 9 ? 3 : 4;
+  const rows = Math.max(1, Math.ceil(fullRoster.length / cols));
+  const cellGap = 8 * u;
   const cellW = (cardW - 56 * u - cellGap * (cols - 1)) / cols;
-  const cellH = 38 * u;
+  const maxRosterH = Math.max(80 * u, cy + cardH - 56 * u - (rosterY + 18 * u));
+  const cellH = Math.min(38 * u, Math.max(28 * u, (maxRosterH - cellGap * (rows - 1)) / rows));
 
-  roster.forEach((riderName, i) => {
+  fullRoster.forEach((riderName, i) => {
     const col = i % cols;
     const row = Math.floor(i / cols);
     const rx = cx + 28 * u + col * (cellW + cellGap);
-    const ry = rosterY + 20 * u + row * (cellH + 8 * u);
-    const itemDelay = Math.max(0, Math.min(1, (progress01 - i * 0.06) * 4));
+    const ry = rosterY + 18 * u + row * (cellH + cellGap);
+    const itemDelay = Math.max(0, Math.min(1, (p - i * 0.04) * 4.5));
 
     ctx.save();
     ctx.globalAlpha = alpha * itemDelay;
-    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillStyle = i === 0 ? 'rgba(229,115,27,0.16)' : 'rgba(255,255,255,0.06)';
     ctx.beginPath();
     ctx.roundRect(rx, ry, cellW, cellH, 7 * u);
     ctx.fill();
-    ctx.strokeStyle = i === 0 ? `${VELONG_ORANGE}99` : 'rgba(255,255,255,0.14)';
+    ctx.strokeStyle = i === 0 ? `${VELONG_ORANGE}BB` : 'rgba(255,255,255,0.14)';
     ctx.lineWidth = Math.max(1, 1.1 * u);
     ctx.stroke();
 
     ctx.fillStyle = i % 2 === 0 ? VELONG_ORANGE : VELONG_BLUE;
-    ctx.fillRect(rx + 8 * u, ry + 9 * u, 3.5 * u, cellH - 18 * u);
+    ctx.fillRect(rx + 8 * u, ry + 7 * u, 3.5 * u, cellH - 14 * u);
 
     ctx.fillStyle = '#FFFFFF';
     ctx.textBaseline = 'middle';
-    ctx.font = `700 ${Math.round(13 * u)}px "Barlow Condensed", sans-serif`;
-    ctx.fillText(riderName.toUpperCase(), rx + 18 * u, ry + cellH / 2);
+    ctx.font = `700 ${Math.round((rows >= 3 ? 11.5 : 13) * u)}px "Barlow Condensed", sans-serif`;
+    ctx.fillText(
+      `${String(i + 1).padStart(2, '0')} ${riderName.toUpperCase()}${i === 0 ? ' ★' : ''}`,
+      rx + 17 * u,
+      ry + cellH / 2
+    );
     ctx.restore();
   });
 
-  // Footer with optional FT Cycle Care Sponsor Plate
-  const footY = cy + cardH - 46 * u;
+  const footY = cy + cardH - 44 * u;
   if (intro.showFtSponsor) {
-    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.fillStyle = '#FFFFFF';
     ctx.beginPath();
-    ctx.roundRect(cx + 28 * u, footY, 134 * u, 30 * u, 6 * u);
+    ctx.roundRect(cx + 28 * u, footY - 1 * u, 112 * u, 32 * u, 6 * u);
     ctx.fill();
-    drawFtLogo(ctx, cx + 34 * u, footY + 3 * u, 122 * u, 24 * u);
+    drawFtLogo(ctx, cx + 32 * u, footY + 1.5 * u, 104 * u, 27 * u);
   }
 
   ctx.textAlign = 'right';

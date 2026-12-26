@@ -63,6 +63,7 @@ export type SelectionTarget =
   | { kind: 'text'; id: string }
   | { kind: 'graphic'; id: string }
   | { kind: 'extraAudio'; id: string }
+  | { kind: 'music' }
   | { kind: 'widget'; id: WidgetKey }
   | { kind: 'mvr' }
   | { kind: 'outro' }
@@ -82,6 +83,9 @@ interface RightInspectorProps {
   onPasteClip: () => void;
   onUpdateTracker: (trackerId: string, patch: Partial<RiderTracker>) => void;
   onAddOrUpdateTrackerKeyframe: (trackerId: string) => void;
+  onAutoTrackRider?: (trackerId: string) => void;
+  autoTrackBusyId?: string | null;
+  autoTrackProgress?: { pct: number; label: string } | null;
   onDeleteTracker: (trackerId: string) => void;
   onUpdateText: (textId: string, patch: Partial<TextOverlay>) => void;
   onDeleteText: (textId: string) => void;
@@ -162,6 +166,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onPasteClip,
   onUpdateTracker,
   onAddOrUpdateTrackerKeyframe,
+  onAutoTrackRider,
+  autoTrackBusyId,
+  autoTrackProgress,
   onDeleteTracker,
   onUpdateText,
   onDeleteText,
@@ -232,6 +239,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       ? (project.extraAudioClips ?? []).find((ea) => ea.id === selection.id) ?? null
       : null;
   const selectedWidgetKey = selection?.kind === 'widget' ? selection.id : null;
+  const isMusicSelected = selection?.kind === 'music';
   const isMvrSelected = selection?.kind === 'mvr';
   const isOutroSelected = selection?.kind === 'outro';
 
@@ -344,6 +352,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               Stacked Audio Layer
             </>
           )}
+          {isMusicSelected && (
+            <>
+              <Volume2 className="h-3.5 w-3.5 text-cyan-400" />
+              Main Music Track (A2)
+            </>
+          )}
           {isMvrSelected && (
             <>
               <Trophy className="h-3.5 w-3.5 text-[#F59E0B]" />
@@ -363,6 +377,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             !selectedGraphic &&
             !selectedOverlayVideo &&
             !selectedExtraAudio &&
+            !isMusicSelected &&
             !isMvrSelected &&
             !isOutroSelected && (
               <>
@@ -943,21 +958,133 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </div>
 
-            {/* Motion Keyframes */}
-            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+            {/* 1-Keyframe Automatic Rider Tracking + Bezier Path Easing */}
+            <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-200">
-                  Motion Keyframes ({selectedTracker.keyframes.length})
+                  Auto-Track &amp; Bezier Motion
                 </span>
+                <span className="font-mono-tabular text-[10px] text-amber-300">
+                  {selectedTracker.keyframes.length} {selectedTracker.keyframes.length === 1 ? 'key' : 'keys'}
+                </span>
+              </div>
+
+              {onAutoTrackRider && (
+                <button
+                  type="button"
+                  disabled={autoTrackBusyId === selectedTracker.id}
+                  onClick={() => onAutoTrackRider(selectedTracker.id)}
+                  className={`flex w-full items-center justify-center gap-1.5 rounded border py-1.5 text-[11px] font-semibold transition-colors ${
+                    autoTrackBusyId === selectedTracker.id
+                      ? 'border-amber-400/50 bg-amber-500/20 text-amber-200 cursor-wait'
+                      : 'border-[#2563EB]/60 bg-[#2563EB]/20 text-sky-100 hover:bg-[#2563EB] hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {autoTrackBusyId === selectedTracker.id
+                    ? autoTrackProgress?.label || 'Tracking rider...'
+                    : selectedTracker.autoTracked
+                    ? 'Re-Track Rider from 1 Keyframe'
+                    : 'Auto-Track Rider (1 Keyframe)'}
+                </button>
+              )}
+
+              {autoTrackBusyId === selectedTracker.id && autoTrackProgress && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#111317]">
+                  <div
+                    className="h-full bg-[#3892F3] transition-all"
+                    style={{ width: `${Math.round(autoTrackProgress.pct * 100)}%` }}
+                  />
+                </div>
+              )}
+
+              <label className="flex cursor-pointer items-center justify-between text-[11px] text-slate-300">
+                <span>Auto-follow from single keyframe</span>
+                <input
+                  type="checkbox"
+                  checked={selectedTracker.autoTrack !== false}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, { autoTrack: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-[#2563EB]"
+                />
+              </label>
+
+              {/* Bezier Easing Mode */}
+              <div className="space-y-1">
+                <span className="text-[11px] text-slate-400">Path Easing Curve</span>
+                <div className="grid grid-cols-2 gap-1">
+                  {(
+                    [
+                      { id: 'cubic-bezier', label: 'Cubic Bezier' },
+                      { id: 'ease-in-out', label: 'Ease In-Out' },
+                      { id: 'catmull-rom', label: 'Curved Spline' },
+                      { id: 'linear', label: 'Linear' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      onClick={() => onUpdateTracker(selectedTracker.id, { easing: mode.id })}
+                      className={`rounded border py-1 text-[10.5px] font-medium transition-colors ${
+                        (selectedTracker.easing ?? 'cubic-bezier') === mode.id
+                          ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                          : 'border-white/10 bg-[#14171D] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Bezier Tension / Smoothing */}
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-400">Bezier Smoothness</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round((selectedTracker.smoothing ?? 0.75) * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={selectedTracker.smoothing ?? 0.75}
+                  onChange={(e) =>
+                    onUpdateTracker(selectedTracker.id, {
+                      smoothing: parseFloat(e.target.value),
+                    })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 pt-0.5">
                 <button
                   onClick={() => onAddOrUpdateTrackerKeyframe(selectedTracker.id)}
-                  className="flex items-center gap-1 rounded bg-[#20242B] border border-white/10 px-2 py-1 text-[11px] font-medium text-slate-100 hover:border-[#F59E0B]"
+                  className="flex flex-1 items-center justify-center gap-1 rounded bg-[#20242B] border border-white/10 px-2 py-1 text-[11px] font-medium text-slate-100 hover:border-[#F59E0B]"
                 >
                   <Plus className="h-3 w-3" /> Key @ {playheadSec.toFixed(1)}s
                 </button>
+                {selectedTracker.keyframes.length > 1 && (
+                  <button
+                    onClick={() => {
+                      const anchor = selectedTracker.anchorKeyframe ?? selectedTracker.keyframes[0];
+                      onUpdateTracker(selectedTracker.id, {
+                        keyframes: [anchor],
+                        autoTracked: false,
+                      });
+                    }}
+                    title="Reset back to 1 keyframe"
+                    className="rounded border border-white/10 bg-[#14171D] px-2 py-1 text-[10.5px] text-slate-400 hover:text-white"
+                  >
+                    1 Key
+                  </button>
+                )}
               </div>
               <p className="text-[10px] text-slate-500">
-                Scrub to any frame and drag the rider pin directly on the video canvas to auto-keyframe smooth tracking.
+                Drop 1 pin on any rider and click Auto-Track, or drag on another frame to curve a smooth Bezier path.
               </p>
             </div>
 
@@ -1983,6 +2110,129 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
         )}
 
+        {/* ============== MAIN MUSIC (A2) DURATION & VOLUME INSPECTOR ============== */}
+        {isMusicSelected && (
+          <div className="space-y-3.5">
+            <div className="rounded-md border border-cyan-500/30 bg-cyan-500/10 p-2.5">
+              <div className="truncate text-xs font-semibold text-white">
+                {project.audio.musicName || 'No Music Track Loaded'}
+              </div>
+              <div className="mt-0.5 font-mono-tabular text-[10px] text-cyan-200">
+                Track A2 · {(project.audio.musicStartSec ?? 0).toFixed(1)}s –{' '}
+                {project.audio.musicEndSec !== undefined
+                  ? `${project.audio.musicEndSec.toFixed(1)}s`
+                  : 'End'}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Start (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={Number((project.audio.musicStartSec ?? 0).toFixed(2))}
+                  onChange={(e) => {
+                    const nextStart = Math.max(0, parseFloat(e.target.value) || 0);
+                    onUpdateAudio({ musicStartSec: nextStart });
+                  }}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">End (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={(project.audio.musicStartSec ?? 0) + 0.5}
+                  value={
+                    project.audio.musicEndSec !== undefined
+                      ? Number(project.audio.musicEndSec.toFixed(2))
+                      : ''
+                  }
+                  placeholder="Full"
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    onUpdateAudio({
+                      musicEndSec: Number.isFinite(val)
+                        ? Math.max((project.audio.musicStartSec ?? 0) + 0.5, val)
+                        : undefined,
+                    });
+                  }}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">Music Volume</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {project.audio.a2Muted ? 'MUTED' : `${Math.round(project.audio.a2Volume * 100)}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(project.audio.a2Volume * 100)}
+                onChange={(e) =>
+                  onUpdateAudio({
+                    a2Volume: Number(e.target.value) / 100,
+                    a2Muted: Number(e.target.value) === 0,
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Fade In (s)</span>
+                <input
+                  type="number"
+                  step={0.2}
+                  min={0}
+                  max={10}
+                  value={project.audio.musicFadeInSec ?? 1.2}
+                  onChange={(e) =>
+                    onUpdateAudio({ musicFadeInSec: Math.max(0, parseFloat(e.target.value) || 0) })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Fade Out (s)</span>
+                <input
+                  type="number"
+                  step={0.2}
+                  min={0}
+                  max={10}
+                  value={project.audio.musicFadeOutSec ?? 2.0}
+                  onChange={(e) =>
+                    onUpdateAudio({ musicFadeOutSec: Math.max(0, parseFloat(e.target.value) || 0) })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+            </div>
+
+            <button
+              onClick={() =>
+                onUpdateAudio({
+                  musicStartSec: 0,
+                  musicEndSec: undefined,
+                  musicTrimStartSec: 0,
+                })
+              }
+              className="w-full rounded border border-white/10 bg-[#20242B] py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+            >
+              Reset Music Duration to Full Timeline
+            </button>
+          </div>
+        )}
+
         {/* ============== GLOBAL HUD, WIDGETS, SYNC & AUDIO INSPECTOR ============== */}
         {!selectedClip &&
           !selectedTransitionClip &&
@@ -1991,6 +2241,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           !selectedGraphic &&
           !selectedOverlayVideo &&
           !selectedExtraAudio &&
+          !isMusicSelected &&
           !isMvrSelected &&
           !isOutroSelected && (
           <div className="space-y-5">

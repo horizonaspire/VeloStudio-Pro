@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, MonitorDown, Plus, Redo2, RefreshCw, Undo2, Upload, WifiOff } from 'lucide-react';
+import { Download, MonitorDown, PlayCircle, Plus, Redo2, RefreshCw, Undo2, Upload, WifiOff } from 'lucide-react';
 import {
   createDefaultWidgetOffsets,
   createDemoRideTelemetry,
@@ -11,6 +11,7 @@ import {
   renderMostValuableRiderCard,
   renderOutroCard,
 } from './engine/hudRenderer';
+import { preloadRideOverviewTiles } from './engine/mapRenderer';
 import {
   buildBeatSyncedClips,
   detectAudioBeatsFromUrl,
@@ -39,6 +40,7 @@ import {
 } from './engine/storage';
 import {
   computeClockAutoSyncOffsetMs,
+  computeSequenceCardsLayout,
   computeTimelinePlacements,
   evaluateTelemetryAtTimelineTime,
   extractGoproGpmfTelemetry,
@@ -53,7 +55,22 @@ import { LeftDock, type LeftTab } from './components/LeftDock';
 import { RightInspector, type SelectionTarget } from './components/RightInspector';
 import { PreviewStage } from './components/PreviewStage';
 import { SourceMonitor } from './components/SourceMonitor';
-import { PremiereTimeline } from './components/PremiereTimeline';
+import {
+  PremiereTimeline,
+  type DeletableTrackItemKind,
+  type MovableTrackItemKind,
+} from './components/PremiereTimeline';
+import { TelemetryProfileChart } from './components/TelemetryProfileChart';
+import { autoTrackRiderFromSingleKeyframe } from './engine/riderAutoTracker';
+import {
+  extractRiderNameFromFitFilename,
+  findBestRosterMatchIndex,
+  normalizeRiderMatchKey,
+} from './engine/fitProjectBuilder';
+import {
+  startVelongIntroAudio,
+  type VelongIntroAudioHandle,
+} from './engine/velongIntroAudio';
 import { AddStyleModal } from './components/AddStyleModal';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import {
@@ -65,6 +82,10 @@ import {
   ExportModal,
   type ExportOptions,
 } from './components/ExportAndInstallModals';
+import {
+  TutorialVideoModal,
+  type TutorialQuickAction,
+} from './components/TutorialVideoModal';
 import type {
   AspectRatio,
   AudioConfig,
@@ -220,6 +241,16 @@ export default function App() {
   const [detectingBeats, setDetectingBeats] = useState(false);
   const [hasCopiedClip, setHasCopiedClip] = useState(false);
   const copiedClipRef = useRef<{ clip: VideoClip; sourceClipId: string } | null>(null);
+  const [autoTrackBusyId, setAutoTrackBusyId] = useState<string | null>(null);
+  const [autoTrackProgress, setAutoTrackProgress] = useState<{ pct: number; label: string } | null>(
+    null
+  );
+  const autoTrackAbortRef = useRef<AbortController | null>(null);
+  const [inOutRange, setInOutRange] = useState<{ inSec: number | null; outSec: number | null }>({
+    inSec: null,
+    outSec: null,
+  });
+  const [loopInOut, setLoopInOut] = useState(false);
 
   // Source Monitor & Media Bin (scrub & preview clips before adding to timeline)
   const [showSourceMonitor, setShowSourceMonitor] = useState(false);
@@ -245,6 +276,7 @@ export default function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [addStyleModalOpen, setAddStyleModalOpen] = useState(false);
   const [newProjectWizardOpen, setNewProjectWizardOpen] = useState(false);
+  const [tutorialModalOpen, setTutorialModalOpen] = useState(false);
 
   const activeCustomStyle = useMemo(
     () =>
@@ -275,6 +307,7 @@ export default function App() {
   const masterGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const exportAudioDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const introAudioHandleRef = useRef<VelongIntroAudioHandle | null>(null);
   const mediaSourceMapRef = useRef<WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>>(
     new WeakMap()
   );
@@ -386,20 +419,27 @@ export default function App() {
     () => computeTimelinePlacements(project.clips),
     [project.clips]
   );
-  const introDurationSec = project.introSlate?.enabled
-    ? Math.max(2, project.introSlate.durationSec || 3)
-    : 0;
-  const mvrDurationSec = project.mvrCard?.enabled
-    ? Math.max(2, project.mvrCard.durationSec || 4)
-    : 0;
-  const outroEnabled = project.outroCard
-    ? project.outroCard.enabled
-    : project.hud.showOutroCard;
-  const outroDurationSec = outroEnabled
-    ? Math.max(2, project.outroCard?.durationSec || 4)
-    : 0;
-  const fullTimelineSec =
-    introDurationSec + totalDurationSec + mvrDurationSec + outroDurationSec;
+  const cardsLayout = useMemo(
+    () => computeSequenceCardsLayout(project, totalDurationSec),
+    [
+      project.introSlate,
+      project.mvrCard,
+      project.outroCard,
+      project.hud.showOutroCard,
+      totalDurationSec,
+    ]
+  );
+  const {
+    introDur: introDurationSec,
+    mvrDur: mvrDurationSec,
+    mvrStartSec,
+    mvrEndSec,
+    outroDur: outroDurationSec,
+    outroStartSec,
+    outroEndSec,
+    fullTimelineSec,
+  } = cardsLayout;
+  const outroEnabled = outroDurationSec > 0;
   const ridePlayheadSec = Math.max(0, Math.min(totalDurationSec, playheadSec - introDurationSec));
 
   // Mount every <video> into a hidden DOM container & repaint stage on every frame/seek/load
@@ -633,8 +673,21 @@ export default function App() {
 
   // Sync real HTMLVideoElements + Rear Cam + Music playback with 4-phase playhead
   useEffect(() => {
+    const inIntroSlateSync = introDurationSec > 0 && playheadSec < introDurationSec;
+    const inOutroSync =
+      outroDurationSec > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec;
+    const inMvrSync =
+      !inOutroSync &&
+      mvrDurationSec > 0 &&
+      playheadSec >= mvrStartSec &&
+      playheadSec <= mvrEndSec;
     const rideTlSec = playheadSec - introDurationSec;
-    const inRidePhase = rideTlSec >= 0 && rideTlSec < totalDurationSec;
+    const inRidePhase =
+      !inIntroSlateSync &&
+      !inMvrSync &&
+      !inOutroSync &&
+      rideTlSec >= 0 &&
+      rideTlSec < totalDurationSec;
     const activePlacement = inRidePhase
       ? placements.find((p) => rideTlSec >= p.timelineStartSec && rideTlSec < p.timelineEndSec)
       : undefined;
@@ -646,6 +699,34 @@ export default function App() {
 
     if (isPlaying && audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
+    }
+
+    // Live Velong Community Freewheel Buzz + Drop Beat Intro Audio Sync
+    const inIntroAudioPhase =
+      isPlaying &&
+      !isExporting &&
+      introDurationSec > 0 &&
+      playheadSec < introDurationSec - 0.05 &&
+      (project.introSlate?.soundMode ?? 'freewheel-drop') !== 'off';
+
+    if (inIntroAudioPhase && !introAudioHandleRef.current) {
+      const ctx = ensureAudioGraph();
+      if (ctx && masterGainRef.current) {
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        introAudioHandleRef.current = startVelongIntroAudio(
+          ctx,
+          masterGainRef.current,
+          introDurationSec,
+          project.introSlate?.soundMode ?? 'freewheel-drop',
+          Math.max(0, playheadSec),
+          a2EffectiveMuted ? 0 : Math.max(0.5, project.audio.a2Volume || 0.85)
+        );
+      }
+    } else if (!inIntroAudioPhase && introAudioHandleRef.current) {
+      introAudioHandleRef.current.stop();
+      introAudioHandleRef.current = null;
     }
 
     // Update Web Audio Wind Noise Filter & Track Gains
@@ -777,21 +858,45 @@ export default function App() {
       rearVid.pause();
     }
 
-    // Music Track A2 sync (plays smoothly from Intro Slate through Outro with fade-out)
+    // Music Track A2 sync (respects custom start/end clip range, trim offset, and fade-in/out)
     const music = musicAudioRef.current;
     if (music && project.audio.musicUrl) {
+      const mStart = Math.max(0, project.audio.musicStartSec ?? 0);
+      const mEnd = Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec);
+      const mTrim = Math.max(0, project.audio.musicTrimStartSec ?? 0);
+      const inMusicRange = playheadSec >= mStart && playheadSec < mEnd;
       const routedViaWebAudio = mediaSourceMapRef.current.has(music);
       music.muted = routedViaWebAudio ? false : a2EffectiveMuted;
+      const fadeIn = project.audio.musicFadeInSec ?? 0;
       const fadeOut = project.audio.musicFadeOutSec ?? 2.0;
-      const rem = fullTimelineSec - playheadSec;
-      const fadeMult = fadeOut > 0 && rem < fadeOut ? Math.max(0, rem / fadeOut) : 1;
+      const elapsedInMusic = playheadSec - mStart;
+      const remInMusic = mEnd - playheadSec;
+      let fadeMult = 1;
+      if (fadeIn > 0 && elapsedInMusic < fadeIn) {
+        fadeMult = Math.min(fadeMult, Math.max(0, elapsedInMusic / fadeIn));
+      }
+      if (fadeOut > 0 && remInMusic < fadeOut) {
+        fadeMult = Math.min(fadeMult, Math.max(0, remInMusic / fadeOut));
+      }
       music.volume = routedViaWebAudio
         ? 1
         : Math.max(0, Math.min(1, project.audio.a2Volume * fadeMult));
-      if (isPlaying && music.paused && playheadSec < fullTimelineSec) {
-        music.currentTime = playheadSec % Math.max(1, music.duration || 60);
-        music.play().catch(() => {});
-      } else if ((!isPlaying || playheadSec >= fullTimelineSec) && !music.paused) {
+      if (inMusicRange) {
+        const musicDur = Math.max(1, Number.isFinite(music.duration) && music.duration > 0 ? music.duration : 60);
+        const targetMusicSec = (mTrim + elapsedInMusic) % musicDur;
+        if (Math.abs(music.currentTime - targetMusicSec) > (isPlaying ? 0.5 : 0.12)) {
+          try {
+            music.currentTime = targetMusicSec;
+          } catch {
+            // ignore seek error before metadata
+          }
+        }
+        if (isPlaying && music.paused) {
+          music.play().catch(() => {});
+        } else if (!isPlaying && !music.paused) {
+          music.pause();
+        }
+      } else if (!music.paused) {
         music.pause();
       }
     }
@@ -805,7 +910,7 @@ export default function App() {
       el.muted = routedViaWebAudio ? false : ea.muted || a2EffectiveMuted;
       el.volume = routedViaWebAudio ? 1 : Math.max(0, Math.min(1, ea.volume));
       if (inRange) {
-        const localTarget = Math.max(0, playheadSec - ea.startTimeSec);
+        const localTarget = Math.max(0, (ea.trimStartSec ?? 0) + (playheadSec - ea.startTimeSec));
         const bounded =
           Number.isFinite(el.duration) && el.duration > 0
             ? Math.min(el.duration - 0.02, localTarget)
@@ -829,15 +934,33 @@ export default function App() {
   }, [
     playheadSec,
     introDurationSec,
+    mvrDurationSec,
+    mvrStartSec,
+    mvrEndSec,
+    outroDurationSec,
+    outroStartSec,
+    outroEndSec,
     isPlaying,
+    isExporting,
     placements,
     project.audio,
+    project.introSlate?.soundMode,
     project.rearCam,
     project.overlayVideoClips,
     project.extraAudioClips,
     totalDurationSec,
     fullTimelineSec,
   ]);
+
+  // Clean up intro audio synth on unmount or when sound mode / duration changes
+  useEffect(() => {
+    return () => {
+      if (introAudioHandleRef.current) {
+        introAudioHandleRef.current.stop();
+        introAudioHandleRef.current = null;
+      }
+    };
+  }, [project.introSlate?.soundMode, introDurationSec]);
 
   // Live Audio Level VU Meter (real Web Audio AnalyserNode peak metering)
   useEffect(() => {
@@ -863,20 +986,27 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isPlaying, isExporting]);
 
-  // Smooth 60fps Playback Loop
+  // Smooth 60fps Playback Loop (supports Premiere Pro In/Out Work Area Loop)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
     let lastTs = performance.now();
+    const hasWorkArea =
+      inOutRange.inSec !== null &&
+      inOutRange.outSec !== null &&
+      inOutRange.outSec > inOutRange.inSec + 0.1;
+    const loopStart = hasWorkArea ? inOutRange.inSec! : 0;
+    const loopEnd = hasWorkArea ? Math.min(fullTimelineSec, inOutRange.outSec!) : fullTimelineSec;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000);
       lastTs = now;
       setPlayheadSec((prev) => {
         const next = prev + dt;
-        if (next >= fullTimelineSec) {
+        if (next >= loopEnd) {
+          if (loopInOut) return loopStart;
           setIsPlaying(false);
-          return 0;
+          return loopStart;
         }
         return next;
       });
@@ -884,7 +1014,7 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, fullTimelineSec]);
+  }, [isPlaying, fullTimelineSec, loopInOut, inOutRange]);
 
   // =================== CLIP COPY / CUT / PASTE & SESSION RENAME ===================
 
@@ -1183,7 +1313,7 @@ export default function App() {
         setActiveTool('text');
       } else if (!mod && !e.altKey && key === 'k') {
         setActiveTool('tracker');
-      } else if (!mod && !e.altKey && key === 'z') {
+      } else if (!mod && !e.altKey && !e.shiftKey && key === 'z') {
         setActiveTool('zoom');
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -1795,14 +1925,15 @@ export default function App() {
     if (!ctx) return;
 
     const inIntroSlate = introDurationSec > 0 && playheadSec < introDurationSec;
-    const rideElapsed = Math.max(0, playheadSec - introDurationSec);
-    const inMvrCard =
-      mvrDurationSec > 0 &&
-      rideElapsed > totalDurationSec &&
-      rideElapsed <= totalDurationSec + mvrDurationSec;
     const inOutro =
-      outroDurationSec > 0 && rideElapsed > totalDurationSec + mvrDurationSec;
-    const renderTime = Math.max(0, Math.min(rideElapsed, totalDurationSec));
+      outroDurationSec > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec;
+    const inMvrCard =
+      !inOutro &&
+      mvrDurationSec > 0 &&
+      playheadSec >= mvrStartSec &&
+      playheadSec <= mvrEndSec;
+    const rawRideElapsed = playheadSec - introDurationSec;
+    const renderTime = Math.max(0, Math.min(rawRideElapsed, totalDurationSec));
 
     if (inIntroSlate && project.introSlate) {
       renderIntroSlateCard(
@@ -1812,14 +1943,14 @@ export default function App() {
         ride,
         project.hud,
         project.introSlate,
-        Math.min(1, playheadSec / introDurationSec)
+        Math.min(1, Math.max(0, playheadSec / introDurationSec))
       );
     } else {
       renderVideoTrack({
         ctx,
         width: w,
         height: h,
-        timelineSec: renderTime,
+        timelineSec: rawRideElapsed,
         clips: project.clips,
         v1Visible: project.trackMeta.v1Visible,
         videoElements: videoElementsRef.current,
@@ -1834,7 +1965,7 @@ export default function App() {
           ride,
           project.hud,
           project.mvrCard,
-          Math.min(1, (rideElapsed - totalDurationSec) / mvrDurationSec)
+          Math.min(1, Math.max(0, (playheadSec - mvrStartSec) / mvrDurationSec))
         );
       } else if (inOutro) {
         renderOutroCard(
@@ -1843,71 +1974,78 @@ export default function App() {
           h,
           ride,
           project.hud,
-          Math.min(1, (rideElapsed - totalDurationSec - mvrDurationSec) / outroDurationSec),
+          Math.min(1, Math.max(0, (playheadSec - outroStartSec) / outroDurationSec)),
           project.outroCard
         );
       } else {
-        const evalSample = evaluateTelemetryAtTimelineTime(
-          renderTime,
-          project.clips,
-          ride,
-          project.hud.showGhostComparison ? ghostRide : null,
-          project.syncOffsetMs,
-          project.hud.smoothingSec,
-          project.hud.privacyZoneMeters,
-          project.driftPins,
-          project.customLapMarkersSec,
-          {
-            riderWeightKg: project.hud.riderWeightKg,
-            cleanSensorGlitches: project.hud.cleanSensorGlitches,
-            segments: project.segments,
-            hudFadeRanges: project.hudFadeRanges,
-          }
-        );
+        const hasActiveV1Clip =
+          rawRideElapsed >= 0 &&
+          placements.some(
+            (pl) => rawRideElapsed >= pl.timelineStartSec && rawRideElapsed < pl.timelineEndSec
+          );
         renderOverlayVideos({
           ctx,
           width: w,
           height: h,
-          timelineSec: renderTime,
+          timelineSec: rawRideElapsed,
           overlayVideos: project.overlayVideoClips,
           videoElements: videoElementsRef.current,
           v1Visible: project.trackMeta.v1Visible,
           chromaKeyMode: chromaPreview,
         });
-        renderRearCamPip({
-          ctx,
-          width: w,
-          height: h,
-          timelineSec: renderTime,
-          rearCam: project.rearCam,
-          rearVideoEl: rearVideoRef.current,
-          chromaKeyMode: chromaPreview,
-        });
-        renderHudLayer({
-          ctx,
-          width: w,
-          height: h,
-          aspectRatio: project.aspectRatio,
-          timelineSec: renderTime,
-          ride,
-          evaluated: evalSample,
-          hud: project.hud,
-          customStyle: activeCustomStyle,
-          riderTrackers: project.riderTrackers,
-          textOverlays: project.textOverlays,
-          locationWaypoints: project.locationWaypoints,
-          groupRiders: project.groupRiders,
-          sponsorPopups: project.sponsorPopups,
-          v2Visible: project.trackMeta.v2Visible,
-          v3Visible: project.trackMeta.v3Visible,
-          selectedItem: null,
-          isExporting: true,
-        });
+        if (hasActiveV1Clip) {
+          const evalSample = evaluateTelemetryAtTimelineTime(
+            renderTime,
+            project.clips,
+            ride,
+            project.hud.showGhostComparison ? ghostRide : null,
+            project.syncOffsetMs,
+            project.hud.smoothingSec,
+            project.hud.privacyZoneMeters,
+            project.driftPins,
+            project.customLapMarkersSec,
+            {
+              riderWeightKg: project.hud.riderWeightKg,
+              cleanSensorGlitches: project.hud.cleanSensorGlitches,
+              segments: project.segments,
+              hudFadeRanges: project.hudFadeRanges,
+            }
+          );
+          renderRearCamPip({
+            ctx,
+            width: w,
+            height: h,
+            timelineSec: renderTime,
+            rearCam: project.rearCam,
+            rearVideoEl: rearVideoRef.current,
+            chromaKeyMode: chromaPreview,
+          });
+          renderHudLayer({
+            ctx,
+            width: w,
+            height: h,
+            aspectRatio: project.aspectRatio,
+            timelineSec: renderTime,
+            ride,
+            evaluated: evalSample,
+            hud: project.hud,
+            customStyle: activeCustomStyle,
+            riderTrackers: project.riderTrackers,
+            textOverlays: project.textOverlays,
+            locationWaypoints: project.locationWaypoints,
+            groupRiders: project.groupRiders,
+            sponsorPopups: project.sponsorPopups,
+            v2Visible: project.trackMeta.v2Visible,
+            v3Visible: project.trackMeta.v3Visible,
+            selectedItem: null,
+            isExporting: true,
+          });
+        }
         renderGraphicOverlays({
           ctx,
           width: w,
           height: h,
-          timelineSec: renderTime,
+          timelineSec: rawRideElapsed,
           graphics: project.graphicOverlays,
           v3Visible: project.trackMeta.v3Visible,
         });
@@ -1938,24 +2076,54 @@ export default function App() {
       } else {
         setRide(parsed);
         const primaryClip = project.clips[0];
+        let nextSyncMs = 0;
+        let syncNote = '0.0s';
         if (primaryClip?.creationEpochMs && parsed.startEpochMs) {
           const sync = computeClockAutoSyncOffsetMs(
             primaryClip.creationEpochMs,
             parsed.startEpochMs,
             parsed.summary.durationSec
           );
-          setProject((prev) => ({ ...prev, syncOffsetMs: sync.offsetMs }));
-          notify(
-            `Parsed ${parsed.sourceFormat}: ${parsed.name} · ${parsed.summary.totalDistanceKm} km (${
-              sync.matched ? 'Auto-Synced' : '0.0s'
-            })`
-          );
-        } else {
-          setProject((prev) => ({ ...prev, syncOffsetMs: 0 }));
-          notify(
-            `Parsed ${parsed.sourceFormat}: ${parsed.name} · ${parsed.summary.totalDistanceKm} km`
-          );
+          nextSyncMs = sync.offsetMs;
+          syncNote = sync.matched ? 'Auto-Synced' : '0.0s';
         }
+
+        // Auto-link Lead .GPX / .FIT / .FITT filename to Peloton Roster (e.g. Balo.gpx -> Balo)
+        const extractedLead = extractRiderNameFromFitFilename(file.name);
+        let linkedLeadName = extractedLead;
+        setProject((prev) => {
+          const curRoster = (prev.introSlate?.roster ?? []).filter(
+            (n) => n.trim() && n.trim().toUpperCase() !== 'VELONG PELOTON'
+          );
+          const matchIdx = findBestRosterMatchIndex(file.name, curRoster);
+          const nextRoster = [...curRoster];
+          if (matchIdx >= 0) {
+            const [matched] = nextRoster.splice(matchIdx, 1);
+            nextRoster.unshift(matched);
+            linkedLeadName = matched;
+          } else if (extractedLead && extractedLead !== 'Rider') {
+            nextRoster.unshift(extractedLead);
+            if (nextRoster.length > 12) nextRoster.length = 12;
+          }
+          const nextGroupRiders = (prev.groupRiders ?? []).map((gr) =>
+            gr.isPrimary ? { ...gr, name: linkedLeadName } : gr
+          );
+          return {
+            ...prev,
+            syncOffsetMs: nextSyncMs,
+            introSlate: prev.introSlate
+              ? {
+                  ...prev.introSlate,
+                  roster: nextRoster.length > 0 ? nextRoster : prev.introSlate.roster,
+                }
+              : prev.introSlate,
+            groupRiders: nextGroupRiders,
+          };
+        });
+
+        notify(
+          `Parsed ${parsed.sourceFormat}: ${parsed.name} · Linked Lead "${linkedLeadName}" · ${parsed.summary.totalDistanceKm} km (${syncNote})`
+        );
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to parse telemetry file.');
@@ -2161,15 +2329,22 @@ export default function App() {
     if (localTimeline < 0.4 || p.timelineDurationSec - localTimeline < 0.4) return;
 
     const splitSourceSec = p.clip.trimStartSec + localTimeline * p.clip.speedMultiplier;
+    const hasExplicitPlacement =
+      p.clip.timelineStartSec !== undefined ||
+      project.clips.some((c) => typeof c.timelineStartSec === 'number');
     const leftClip: VideoClip = {
       ...p.clip,
       trimEndSec: splitSourceSec,
+      ...(hasExplicitPlacement ? { timelineStartSec: Number(p.timelineStartSec.toFixed(3)) } : {}),
     };
     const rightClip: VideoClip = {
       ...p.clip,
       id: `${p.clip.id}-part-${Date.now().toString(36).slice(-4)}`,
       name: `${p.clip.name} (Cut)`,
       trimStartSec: splitSourceSec,
+      ...(hasExplicitPlacement
+        ? { timelineStartSec: Number((p.timelineStartSec + localTimeline).toFixed(3)) }
+        : {}),
     };
 
     if (p.clip.videoUrl) {
@@ -2179,9 +2354,14 @@ export default function App() {
     }
 
     setProject((prev) => {
+      const { placements: prevPlacements } = computeTimelinePlacements(prev.clips);
       const idx = prev.clips.findIndex((c) => c.id === clipId);
       if (idx === -1) return prev;
-      const next = [...prev.clips];
+      const next = prev.clips.map((c, i) =>
+        hasExplicitPlacement && typeof c.timelineStartSec !== 'number'
+          ? { ...c, timelineStartSec: Number(prevPlacements[i].timelineStartSec.toFixed(3)) }
+          : c
+      );
       next.splice(idx, 1, leftClip, rightClip);
       return { ...prev, clips: next };
     });
@@ -2189,11 +2369,25 @@ export default function App() {
     notify('Sliced clip! Selected cut piece — press Ctrl+C to copy and Ctrl+V to paste.');
   };
 
-  const handleTrimClip = (clipId: string, trimStartSec: number, trimEndSec: number) => {
+  const handleTrimClip = (
+    clipId: string,
+    trimStartSec: number,
+    trimEndSec: number,
+    timelineStartSec?: number
+  ) => {
     setProject((prev) => ({
       ...prev,
       clips: prev.clips.map((c) =>
-        c.id === clipId ? { ...c, trimStartSec, trimEndSec } : c
+        c.id === clipId
+          ? {
+              ...c,
+              trimStartSec,
+              trimEndSec,
+              ...(typeof timelineStartSec === 'number'
+                ? { timelineStartSec: Number(Math.max(0, timelineStartSec).toFixed(3)) }
+                : {}),
+            }
+          : c
       ),
     }));
   };
@@ -2209,12 +2403,199 @@ export default function App() {
       ) {
         return prev;
       }
+      const hasExplicitStarts = prev.clips.some((c) => typeof c.timelineStartSec === 'number');
+      const { placements: curPlacements } = computeTimelinePlacements(prev.clips);
+      const earliestStart =
+        curPlacements.length > 0
+          ? Math.min(...curPlacements.map((pl) => pl.timelineStartSec))
+          : 0;
       const next = [...prev.clips];
       const [moved] = next.splice(fromIndex, 1);
       next.splice(toIndex, 0, moved);
-      return { ...prev, clips: next };
+      if (!hasExplicitStarts) {
+        return { ...prev, clips: next };
+      }
+      let cursor = earliestStart;
+      const repacked = next.map((c) => {
+        const dur = Math.max(0.5, c.trimEndSec - c.trimStartSec) / Math.max(0.25, c.speedMultiplier);
+        const start = Number(cursor.toFixed(3));
+        cursor += dur;
+        return { ...c, timelineStartSec: start };
+      });
+      return { ...prev, clips: repacked };
     });
     notify('Reordered clips on Track V1.');
+  };
+
+  const handleMoveClip = (
+    clipId: string,
+    nextRideStartSec: number,
+    finalizeOrder = false
+  ) => {
+    const safeStart = Number(Math.max(0, nextRideStartSec).toFixed(2));
+    setProject((prev) => {
+      const { placements: curPlacements, totalDurationSec: curTotal } =
+        computeTimelinePlacements(prev.clips);
+      const curLayout = computeSequenceCardsLayout(prev, curTotal);
+
+      let nextClips = prev.clips.map((c, idx) => {
+        const frozenStart =
+          typeof c.timelineStartSec === 'number'
+            ? c.timelineStartSec
+            : Number((curPlacements[idx]?.timelineStartSec ?? 0).toFixed(2));
+        if (c.id === clipId) {
+          return { ...c, timelineStartSec: safeStart };
+        }
+        return c.timelineStartSec === undefined ? { ...c, timelineStartSec: frozenStart } : c;
+      });
+
+      if (finalizeOrder) {
+        nextClips = [...nextClips].sort(
+          (a, b) => (a.timelineStartSec ?? 0) - (b.timelineStartSec ?? 0)
+        );
+      }
+
+      // Freeze MVR & Outro at their current full-timeline positions so sliding clips can open or close gaps cleanly
+      const nextMvrCard =
+        curLayout.mvrDur > 0 && prev.mvrCard && prev.mvrCard.timelineStartSec === undefined
+          ? { ...prev.mvrCard, timelineStartSec: Number(curLayout.mvrStartSec.toFixed(2)) }
+          : prev.mvrCard;
+      const nextOutroCard =
+        curLayout.outroDur > 0
+          ? {
+              ...(prev.outroCard ?? createInitialDemoProject().outroCard!),
+              enabled: true,
+              timelineStartSec:
+                prev.outroCard?.timelineStartSec !== undefined
+                  ? prev.outroCard.timelineStartSec
+                  : Number(curLayout.outroStartSec.toFixed(2)),
+            }
+          : prev.outroCard;
+
+      return {
+        ...prev,
+        clips: nextClips,
+        mvrCard: nextMvrCard,
+        outroCard: nextOutroCard,
+      };
+    });
+  };
+
+  const handleMoveCard = (
+    cardKind: 'mvr' | 'outro',
+    nextStartSec: number,
+    nextDurationSec?: number
+  ) => {
+    const safeStart = Number(Math.max(0, nextStartSec).toFixed(2));
+    setProject((prev) => {
+      const { totalDurationSec: curTotal } = computeTimelinePlacements(prev.clips);
+      const curLayout = computeSequenceCardsLayout(prev, curTotal);
+
+      const baseMvr = prev.mvrCard ?? createInitialDemoProject().mvrCard!;
+      const baseOutro = prev.outroCard ?? createInitialDemoProject().outroCard!;
+
+      if (cardKind === 'mvr') {
+        const nextMvr: MostValuableRiderConfig = {
+          ...baseMvr,
+          enabled: true,
+          timelineStartSec: safeStart,
+          ...(typeof nextDurationSec === 'number'
+            ? { durationSec: Number(Math.max(1.5, Math.min(20, nextDurationSec)).toFixed(1)) }
+            : {}),
+        };
+        // Keep Outro anchored in place when dragging MVR independently
+        const nextOutro: OutroCardConfig | undefined =
+          curLayout.outroDur > 0
+            ? {
+                ...baseOutro,
+                enabled: true,
+                timelineStartSec:
+                  prev.outroCard?.timelineStartSec !== undefined
+                    ? prev.outroCard.timelineStartSec
+                    : Number(curLayout.outroStartSec.toFixed(2)),
+              }
+            : prev.outroCard;
+        return { ...prev, mvrCard: nextMvr, outroCard: nextOutro };
+      }
+
+      const nextOutro: OutroCardConfig = {
+        ...baseOutro,
+        enabled: true,
+        timelineStartSec: safeStart,
+        ...(typeof nextDurationSec === 'number'
+          ? { durationSec: Number(Math.max(1.5, Math.min(20, nextDurationSec)).toFixed(1)) }
+          : {}),
+      };
+      // Keep MVR anchored in place when dragging Outro independently
+      const nextMvr: MostValuableRiderConfig | undefined =
+        curLayout.mvrDur > 0
+          ? {
+              ...baseMvr,
+              enabled: true,
+              timelineStartSec:
+                prev.mvrCard?.timelineStartSec !== undefined
+                  ? prev.mvrCard.timelineStartSec
+                  : Number(curLayout.mvrStartSec.toFixed(2)),
+            }
+          : prev.mvrCard;
+      return { ...prev, mvrCard: nextMvr, outroCard: nextOutro };
+    });
+  };
+
+  const handleCloseV1Gap = (gapStartFullSec: number, gapEndFullSec: number) => {
+    const delta = gapEndFullSec - gapStartFullSec;
+    if (delta < 0.05) return;
+    setProject((prev) => {
+      const { placements: curPlacements, totalDurationSec: curTotal } =
+        computeTimelinePlacements(prev.clips);
+      const curLayout = computeSequenceCardsLayout(prev, curTotal);
+      const eps = 0.05;
+
+      const nextClips = prev.clips.map((c, idx) => {
+        const pStart = curPlacements[idx]?.timelineStartSec ?? 0;
+        const fullStart = curLayout.introDur + pStart;
+        if (fullStart >= gapEndFullSec - eps) {
+          return {
+            ...c,
+            timelineStartSec: Number(Math.max(0, pStart - delta).toFixed(2)),
+          };
+        }
+        return c.timelineStartSec === undefined
+          ? { ...c, timelineStartSec: Number(pStart.toFixed(2)) }
+          : c;
+      });
+
+      const nextMvrCard =
+        curLayout.mvrDur > 0 && prev.mvrCard
+          ? {
+              ...prev.mvrCard,
+              timelineStartSec:
+                curLayout.mvrStartSec >= gapEndFullSec - eps
+                  ? Number(Math.max(0, curLayout.mvrStartSec - delta).toFixed(2))
+                  : Number(curLayout.mvrStartSec.toFixed(2)),
+            }
+          : prev.mvrCard;
+
+      const nextOutroCard =
+        curLayout.outroDur > 0
+          ? {
+              ...(prev.outroCard ?? createInitialDemoProject().outroCard!),
+              enabled: true,
+              timelineStartSec:
+                curLayout.outroStartSec >= gapEndFullSec - eps
+                  ? Number(Math.max(0, curLayout.outroStartSec - delta).toFixed(2))
+                  : Number(curLayout.outroStartSec.toFixed(2)),
+            }
+          : prev.outroCard;
+
+      return {
+        ...prev,
+        clips: nextClips,
+        mvrCard: nextMvrCard,
+        outroCard: nextOutroCard,
+      };
+    });
+    notify(`Closed ${delta.toFixed(1)}s black-space gap on Track V1.`);
   };
 
   const handleTrimTracker = (trackerId: string, startTimeSec: number, endTimeSec: number) => {
@@ -2247,19 +2628,875 @@ export default function App() {
   const handleTrimOverlayVideo = (overlayId: string, startTimeSec: number, endTimeSec: number) => {
     setProject((prev) => ({
       ...prev,
-      overlayVideoClips: (prev.overlayVideoClips ?? []).map((ov) =>
-        ov.id === overlayId ? { ...ov, startTimeSec, endTimeSec } : ov
-      ),
+      overlayVideoClips: (prev.overlayVideoClips ?? []).map((ov) => {
+        if (ov.id !== overlayId) return ov;
+        const startDelta = startTimeSec - ov.startTimeSec;
+        const nextTrimStart = Math.max(0, (ov.trimStartSec ?? 0) + startDelta);
+        return {
+          ...ov,
+          startTimeSec,
+          endTimeSec,
+          trimStartSec: Number(nextTrimStart.toFixed(3)),
+        };
+      }),
     }));
   };
 
   const handleTrimExtraAudio = (audioId: string, startTimeSec: number, endTimeSec: number) => {
     setProject((prev) => ({
       ...prev,
-      extraAudioClips: (prev.extraAudioClips ?? []).map((ea) =>
-        ea.id === audioId ? { ...ea, startTimeSec, endTimeSec } : ea
+      extraAudioClips: (prev.extraAudioClips ?? []).map((ea) => {
+        if (ea.id !== audioId) return ea;
+        const startDelta = startTimeSec - ea.startTimeSec;
+        const nextTrimStart = Math.max(0, (ea.trimStartSec ?? 0) + startDelta);
+        return {
+          ...ea,
+          startTimeSec,
+          endTimeSec,
+          trimStartSec: Number(nextTrimStart.toFixed(3)),
+        };
+      }),
+    }));
+  };
+
+  const handleTrimMusic = (startSec: number, endSec: number) => {
+    setProject((prev) => {
+      const prevStart = prev.audio.musicStartSec ?? 0;
+      const startDelta = startSec - prevStart;
+      const nextTrim = Math.max(0, (prev.audio.musicTrimStartSec ?? 0) + startDelta);
+      return {
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicStartSec: Number(Math.max(0, startSec).toFixed(3)),
+          musicEndSec: Number(Math.max(startSec + 0.25, endSec).toFixed(3)),
+          musicTrimStartSec: Number(nextTrim.toFixed(3)),
+        },
+      };
+    });
+  };
+
+  const handleTrimSponsor = (sponsorId: string, startTimeSec: number, endTimeSec: number) => {
+    const safeStart = Number(Math.max(0, startTimeSec).toFixed(2));
+    const safeDur = Number(Math.max(0.5, endTimeSec - safeStart).toFixed(2));
+    setProject((prev) => ({
+      ...prev,
+      sponsorPopups: (prev.sponsorPopups ?? []).map((sp) =>
+        sp.id === sponsorId ? { ...sp, timeSec: safeStart, durationSec: safeDur } : sp
       ),
     }));
+  };
+
+  // Drag-to-move ANY timeline item horizontally in time (+ optional vertical lane change for stacked layers!)
+  const handleMoveItem = (
+    kind: MovableTrackItemKind,
+    id: string,
+    newStartSec: number,
+    newEndSec: number,
+    deltaSec: number,
+    newLane?: number
+  ) => {
+    if (kind === 'tracker') {
+      setProject((prev) => ({
+        ...prev,
+        riderTrackers: prev.riderTrackers.map((tr) =>
+          tr.id === id
+            ? {
+                ...tr,
+                startTimeSec: newStartSec,
+                endTimeSec: newEndSec,
+                anchorKeyframe: tr.anchorKeyframe
+                  ? {
+                      ...tr.anchorKeyframe,
+                      timeSec: Number(Math.max(0, tr.anchorKeyframe.timeSec + deltaSec).toFixed(3)),
+                    }
+                  : undefined,
+                keyframes: tr.keyframes.map((kf) => ({
+                  ...kf,
+                  timeSec: Number(Math.max(0, kf.timeSec + deltaSec).toFixed(3)),
+                })),
+              }
+            : tr
+        ),
+      }));
+    } else if (kind === 'text') {
+      setProject((prev) => ({
+        ...prev,
+        textOverlays: prev.textOverlays.map((txt) =>
+          txt.id === id ? { ...txt, startTimeSec: newStartSec, endTimeSec: newEndSec } : txt
+        ),
+      }));
+    } else if (kind === 'graphic') {
+      setProject((prev) => ({
+        ...prev,
+        graphicOverlays: (prev.graphicOverlays ?? []).map((g) =>
+          g.id === id
+            ? {
+                ...g,
+                startTimeSec: newStartSec,
+                endTimeSec: newEndSec,
+                lane:
+                  typeof newLane === 'number'
+                    ? Math.max(0, Math.min(5, newLane))
+                    : g.lane,
+              }
+            : g
+        ),
+      }));
+    } else if (kind === 'sponsor') {
+      const safeStart = Number(Math.max(0, newStartSec).toFixed(2));
+      const safeDur = Number(Math.max(0.5, newEndSec - safeStart).toFixed(2));
+      setProject((prev) => ({
+        ...prev,
+        sponsorPopups: (prev.sponsorPopups ?? []).map((sp) =>
+          sp.id === id ? { ...sp, timeSec: safeStart, durationSec: safeDur } : sp
+        ),
+      }));
+    } else if (kind === 'overlayVideo') {
+      setProject((prev) => ({
+        ...prev,
+        overlayVideoClips: (prev.overlayVideoClips ?? []).map((ov) =>
+          ov.id === id
+            ? {
+                ...ov,
+                startTimeSec: newStartSec,
+                endTimeSec: newEndSec,
+                lane:
+                  typeof newLane === 'number'
+                    ? Math.max(0, Math.min(5, newLane))
+                    : ov.lane,
+              }
+            : ov
+        ),
+      }));
+    } else if (kind === 'extraAudio') {
+      setProject((prev) => ({
+        ...prev,
+        extraAudioClips: (prev.extraAudioClips ?? []).map((ea) =>
+          ea.id === id
+            ? {
+                ...ea,
+                startTimeSec: newStartSec,
+                endTimeSec: newEndSec,
+                lane:
+                  typeof newLane === 'number'
+                    ? Math.max(0, Math.min(5, newLane))
+                    : ea.lane,
+              }
+            : ea
+        ),
+      }));
+    } else if (kind === 'music') {
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicStartSec: Number(Math.max(0, newStartSec).toFixed(3)),
+          musicEndSec: Number(Math.max(newStartSec + 0.25, newEndSec).toFixed(3)),
+        },
+      }));
+    }
+  };
+
+  const handleSlipClip = (
+    clipId: string,
+    trimStartSec: number,
+    trimEndSec: number,
+    rideStartSec?: number
+  ) => {
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              trimStartSec,
+              trimEndSec,
+              ...(typeof rideStartSec === 'number' ? { rideStartSec } : {}),
+            }
+          : c
+      ),
+    }));
+  };
+
+  const handleMoveMarker = (markerIdx: number, nextRideSec: number) => {
+    setProject((prev) => {
+      const list = [...(prev.customLapMarkersSec ?? [])];
+      if (markerIdx < 0 || markerIdx >= list.length) return prev;
+      list[markerIdx] = Number(Math.max(0, nextRideSec).toFixed(2));
+      return { ...prev, customLapMarkersSec: list };
+    });
+  };
+
+  const handleUpdateRearCamSync = (syncOffsetMs: number) => {
+    setProject((prev) =>
+      prev.rearCam
+        ? { ...prev, rearCam: { ...prev.rearCam, syncOffsetMs: Math.round(syncOffsetMs) } }
+        : prev
+    );
+  };
+
+  const handleDropBinItemToTimeline = (binItemId: string) => {
+    const found = mediaBin.find((m) => m.id === binItemId);
+    if (!found || found.transcoding) return;
+    handleAddBinItemToTimeline(found, 'append');
+  };
+
+  const handleRateStretchClip = (clipId: string, speedMultiplier: number) => {
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => (c.id === clipId ? { ...c, speedMultiplier } : c)),
+    }));
+  };
+
+  const handleDeleteItem = (kind: DeletableTrackItemKind, id: string) => {
+    if (kind === 'clip') {
+      if (project.clips.length <= 1) {
+        notify('Cannot delete the only video clip on Track V1.');
+        return;
+      }
+      setProject((prev) => ({ ...prev, clips: prev.clips.filter((c) => c.id !== id) }));
+      setSelection(null);
+      notify('Deleted clip from Track V1.');
+      return;
+    }
+    if (kind === 'tracker') {
+      setProject((prev) => ({
+        ...prev,
+        riderTrackers: prev.riderTrackers.filter((t) => t.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted rider tracker.');
+      return;
+    }
+    if (kind === 'text') {
+      setProject((prev) => ({
+        ...prev,
+        textOverlays: prev.textOverlays.filter((t) => t.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted text graphic.');
+      return;
+    }
+    if (kind === 'graphic') {
+      setProject((prev) => ({
+        ...prev,
+        graphicOverlays: (prev.graphicOverlays ?? []).filter((g) => g.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted image graphic.');
+      return;
+    }
+    if (kind === 'sponsor') {
+      setProject((prev) => ({
+        ...prev,
+        sponsorPopups: (prev.sponsorPopups ?? []).filter((sp) => sp.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted sponsor popup.');
+      return;
+    }
+    if (kind === 'overlayVideo') {
+      const v = videoElementsRef.current.get(id);
+      if (v) {
+        v.pause();
+        v.remove();
+        videoElementsRef.current.delete(id);
+      }
+      setProject((prev) => ({
+        ...prev,
+        overlayVideoClips: (prev.overlayVideoClips ?? []).filter((ov) => ov.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted overlay video.');
+      return;
+    }
+    if (kind === 'extraAudio') {
+      const a = extraAudioElsRef.current.get(id);
+      if (a) {
+        a.pause();
+        extraAudioElsRef.current.delete(id);
+      }
+      setProject((prev) => ({
+        ...prev,
+        extraAudioClips: (prev.extraAudioClips ?? []).filter((ea) => ea.id !== id),
+      }));
+      setSelection(null);
+      notify('Deleted audio layer.');
+      return;
+    }
+    if (kind === 'music') {
+      if (musicAudioRef.current) musicAudioRef.current.pause();
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicUrl: null,
+          musicName: null,
+          musicStartSec: undefined,
+          musicEndSec: undefined,
+          musicTrimStartSec: undefined,
+        },
+      }));
+      setSelection(null);
+      notify('Removed main music track (A2).');
+    }
+  };
+
+  const handleDuplicateItem = (kind: Exclude<DeletableTrackItemKind, 'music'>, id: string) => {
+    const suffix = Date.now().toString(36).slice(-4);
+    if (kind === 'clip') {
+      const orig = project.clips.find((c) => c.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: VideoClip = { ...orig, id: dupId, name: `${orig.name} (Copy)` };
+      if (orig.videoUrl) {
+        attachVideoElement(dupId, orig.videoUrl);
+        const f = rawFileMapRef.current.get(orig.id);
+        if (f) rawFileMapRef.current.set(dupId, f);
+      }
+      setProject((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === id);
+        if (idx === -1) return prev;
+        const next = [...prev.clips];
+        next.splice(idx + 1, 0, dup);
+        return { ...prev, clips: next };
+      });
+      setSelection({ kind: 'clip', id: dupId });
+      notify(`Duplicated "${orig.name}" on Track V1.`);
+      return;
+    }
+    if (kind === 'tracker') {
+      const orig = project.riderTrackers.find((t) => t.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: RiderTracker = {
+        ...orig,
+        id: dupId,
+        riderName: `${orig.riderName} (2)`,
+        keyframes: orig.keyframes.map((k) => ({ ...k, x: Math.min(0.92, k.x + 0.04) })),
+      };
+      setProject((prev) => ({ ...prev, riderTrackers: [...prev.riderTrackers, dup] }));
+      setSelection({ kind: 'tracker', id: dupId });
+      notify(`Duplicated tracker "${orig.riderName}".`);
+      return;
+    }
+    if (kind === 'text') {
+      const orig = project.textOverlays.find((t) => t.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: TextOverlay = { ...orig, id: dupId, y: Math.min(0.88, orig.y + 0.08) };
+      setProject((prev) => ({ ...prev, textOverlays: [...prev.textOverlays, dup] }));
+      setSelection({ kind: 'text', id: dupId });
+      notify('Duplicated text graphic.');
+      return;
+    }
+    if (kind === 'graphic') {
+      const orig = (project.graphicOverlays ?? []).find((g) => g.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: GraphicOverlayItem = { ...orig, id: dupId, lane: orig.lane + 1 };
+      setProject((prev) => ({
+        ...prev,
+        graphicOverlays: [...(prev.graphicOverlays ?? []), dup],
+      }));
+      setSelection({ kind: 'graphic', id: dupId });
+      notify(`Duplicated graphic "${orig.name}".`);
+      return;
+    }
+    if (kind === 'overlayVideo') {
+      const orig = (project.overlayVideoClips ?? []).find((o) => o.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: OverlayVideoClip = {
+        ...orig,
+        id: dupId,
+        name: `${orig.name} (Copy)`,
+        lane: orig.lane + 1,
+      };
+      if (orig.videoUrl) attachVideoElement(dupId, orig.videoUrl);
+      setProject((prev) => ({
+        ...prev,
+        overlayVideoClips: [...(prev.overlayVideoClips ?? []), dup],
+      }));
+      setSelection({ kind: 'overlayVideo', id: dupId });
+      notify(`Duplicated overlay video "${orig.name}".`);
+      return;
+    }
+    if (kind === 'extraAudio') {
+      const orig = (project.extraAudioClips ?? []).find((a) => a.id === id);
+      if (!orig) return;
+      const dupId = `${orig.id}-dup-${suffix}`;
+      const dup: ExtraAudioClip = {
+        ...orig,
+        id: dupId,
+        name: `${orig.name} (Copy)`,
+        lane: orig.lane + 1,
+      };
+      if (orig.audioUrl) {
+        const audioEl = new Audio(orig.audioUrl);
+        audioEl.crossOrigin = 'anonymous';
+        audioEl.preload = 'auto';
+        extraAudioElsRef.current.set(dupId, audioEl);
+      }
+      setProject((prev) => ({
+        ...prev,
+        extraAudioClips: [...(prev.extraAudioClips ?? []), dup],
+      }));
+      setSelection({ kind: 'extraAudio', id: dupId });
+      notify(`Duplicated audio "${orig.name}".`);
+    }
+  };
+
+  const handleToggleItemMute = (kind: 'overlayVideo' | 'extraAudio' | 'music', id: string) => {
+    if (kind === 'music') {
+      setProject((prev) => ({
+        ...prev,
+        audio: { ...prev.audio, a2Muted: !prev.audio.a2Muted },
+      }));
+    } else if (kind === 'overlayVideo') {
+      setProject((prev) => ({
+        ...prev,
+        overlayVideoClips: (prev.overlayVideoClips ?? []).map((ov) =>
+          ov.id === id ? { ...ov, muted: !ov.muted } : ov
+        ),
+      }));
+    } else if (kind === 'extraAudio') {
+      setProject((prev) => ({
+        ...prev,
+        extraAudioClips: (prev.extraAudioClips ?? []).map((ea) =>
+          ea.id === id ? { ...ea, muted: !ea.muted } : ea
+        ),
+      }));
+    }
+  };
+
+  const handleSplitItemAt = (
+    kind: MovableTrackItemKind,
+    id: string,
+    splitSec: number
+  ) => {
+    const minSpan = 0.25;
+    if (kind === 'tracker') {
+      const tr = project.riderTrackers.find((t) => t.id === id);
+      if (!tr || splitSec <= tr.startTimeSec + minSpan || splitSec >= tr.endTimeSec - minSpan) return;
+      const leftKfs = tr.keyframes.filter((k) => k.timeSec <= splitSec);
+      const rightKfs = tr.keyframes.filter((k) => k.timeSec >= splitSec);
+      const fallbackPt = tr.anchorKeyframe ?? tr.keyframes[0] ?? { timeSec: splitSec, x: 0.5, y: 0.45 };
+      const leftTail = leftKfs[leftKfs.length - 1] ?? fallbackPt;
+      const rightHead = rightKfs[0] ?? leftTail;
+      const splitPt = { timeSec: Number(splitSec.toFixed(3)), x: rightHead.x, y: rightHead.y };
+      const rightId = `${tr.id}-cut-${Date.now().toString(36).slice(-4)}`;
+      const leftTracker: RiderTracker = {
+        ...tr,
+        endTimeSec: Number(splitSec.toFixed(3)),
+        keyframes: leftKfs.length > 0 ? leftKfs : [{ ...fallbackPt, timeSec: tr.startTimeSec }],
+      };
+      const rightTracker: RiderTracker = {
+        ...tr,
+        id: rightId,
+        riderName: `${tr.riderName} (2)`,
+        startTimeSec: Number(splitSec.toFixed(3)),
+        anchorKeyframe: splitPt,
+        keyframes: rightKfs.length > 0 ? rightKfs : [splitPt],
+      };
+      setProject((prev) => ({
+        ...prev,
+        riderTrackers: prev.riderTrackers.flatMap((t) =>
+          t.id === id ? [leftTracker, rightTracker] : [t]
+        ),
+      }));
+      setSelection({ kind: 'tracker', id: rightId });
+      notify(`Split rider tracker "${tr.riderName}" at ${splitSec.toFixed(2)}s.`);
+      return;
+    }
+
+    if (kind === 'text') {
+      const txt = project.textOverlays.find((t) => t.id === id);
+      if (!txt || splitSec <= txt.startTimeSec + minSpan || splitSec >= txt.endTimeSec - minSpan) return;
+      const rightId = `${txt.id}-cut-${Date.now().toString(36).slice(-4)}`;
+      const left: TextOverlay = { ...txt, endTimeSec: Number(splitSec.toFixed(3)) };
+      const right: TextOverlay = {
+        ...txt,
+        id: rightId,
+        startTimeSec: Number(splitSec.toFixed(3)),
+      };
+      setProject((prev) => ({
+        ...prev,
+        textOverlays: prev.textOverlays.flatMap((t) => (t.id === id ? [left, right] : [t])),
+      }));
+      setSelection({ kind: 'text', id: rightId });
+      notify(`Split text graphic at ${splitSec.toFixed(2)}s.`);
+      return;
+    }
+
+    if (kind === 'graphic') {
+      const gfx = (project.graphicOverlays ?? []).find((g) => g.id === id);
+      if (!gfx || splitSec <= gfx.startTimeSec + minSpan || splitSec >= gfx.endTimeSec - minSpan) return;
+      const rightId = `${gfx.id}-cut-${Date.now().toString(36).slice(-4)}`;
+      const left: GraphicOverlayItem = { ...gfx, endTimeSec: Number(splitSec.toFixed(3)) };
+      const right: GraphicOverlayItem = {
+        ...gfx,
+        id: rightId,
+        startTimeSec: Number(splitSec.toFixed(3)),
+      };
+      setProject((prev) => ({
+        ...prev,
+        graphicOverlays: (prev.graphicOverlays ?? []).flatMap((g) =>
+          g.id === id ? [left, right] : [g]
+        ),
+      }));
+      setSelection({ kind: 'graphic', id: rightId });
+      notify(`Split graphic "${gfx.name}" at ${splitSec.toFixed(2)}s.`);
+      return;
+    }
+
+    if (kind === 'overlayVideo') {
+      const ov = (project.overlayVideoClips ?? []).find((o) => o.id === id);
+      if (!ov || splitSec <= ov.startTimeSec + minSpan || splitSec >= ov.endTimeSec - minSpan) return;
+      const rightId = `${ov.id}-cut-${Date.now().toString(36).slice(-4)}`;
+      const left: OverlayVideoClip = { ...ov, endTimeSec: Number(splitSec.toFixed(3)) };
+      const right: OverlayVideoClip = {
+        ...ov,
+        id: rightId,
+        name: `${ov.name} (Cut)`,
+        startTimeSec: Number(splitSec.toFixed(3)),
+        trimStartSec: Number(((ov.trimStartSec ?? 0) + (splitSec - ov.startTimeSec)).toFixed(3)),
+      };
+      if (ov.videoUrl) {
+        attachVideoElement(rightId, ov.videoUrl);
+      }
+      setProject((prev) => ({
+        ...prev,
+        overlayVideoClips: (prev.overlayVideoClips ?? []).flatMap((o) =>
+          o.id === id ? [left, right] : [o]
+        ),
+      }));
+      setSelection({ kind: 'overlayVideo', id: rightId });
+      notify(`Split overlay video "${ov.name}" at ${splitSec.toFixed(2)}s.`);
+      return;
+    }
+
+    if (kind === 'extraAudio') {
+      const ea = (project.extraAudioClips ?? []).find((a) => a.id === id);
+      if (!ea || splitSec <= ea.startTimeSec + minSpan || splitSec >= ea.endTimeSec - minSpan) return;
+      const rightId = `${ea.id}-cut-${Date.now().toString(36).slice(-4)}`;
+      const left: ExtraAudioClip = { ...ea, endTimeSec: Number(splitSec.toFixed(3)) };
+      const right: ExtraAudioClip = {
+        ...ea,
+        id: rightId,
+        name: `${ea.name} (Cut)`,
+        startTimeSec: Number(splitSec.toFixed(3)),
+        trimStartSec: Number(((ea.trimStartSec ?? 0) + (splitSec - ea.startTimeSec)).toFixed(3)),
+      };
+      if (ea.audioUrl) {
+        const audioEl = new Audio(ea.audioUrl);
+        audioEl.crossOrigin = 'anonymous';
+        audioEl.preload = 'auto';
+        extraAudioElsRef.current.set(rightId, audioEl);
+      }
+      setProject((prev) => ({
+        ...prev,
+        extraAudioClips: (prev.extraAudioClips ?? []).flatMap((a) =>
+          a.id === id ? [left, right] : [a]
+        ),
+      }));
+      setSelection({ kind: 'extraAudio', id: rightId });
+      notify(`Split audio clip "${ea.name}" at ${splitSec.toFixed(2)}s.`);
+      return;
+    }
+
+    if (kind === 'music') {
+      const mStart = Math.max(0, project.audio.musicStartSec ?? 0);
+      const mEnd = Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec);
+      if (splitSec <= mStart + minSpan || splitSec >= mEnd - minSpan) return;
+      // Clip start of music track to cursor when splitting in first half, else clip end
+      if (splitSec - mStart <= mEnd - splitSec) {
+        handleTrimMusic(splitSec, mEnd);
+        notify(`Clipped music start to ${splitSec.toFixed(2)}s.`);
+      } else {
+        handleTrimMusic(mStart, splitSec);
+        notify(`Clipped music end to ${splitSec.toFixed(2)}s.`);
+      }
+      setSelection({ kind: 'music' });
+    }
+  };
+
+  const resolveTargetAtPlayhead = (): SelectionTarget => {
+    if (selection && selection.kind !== 'widget' && selection.kind !== 'transition' && selection.kind !== 'mvr' && selection.kind !== 'outro') {
+      return selection;
+    }
+    const tr = project.riderTrackers.find(
+      (t) => ridePlayheadSec >= t.startTimeSec && ridePlayheadSec <= t.endTimeSec
+    );
+    if (tr) return { kind: 'tracker', id: tr.id };
+    const txt = project.textOverlays.find(
+      (t) => ridePlayheadSec >= t.startTimeSec && ridePlayheadSec <= t.endTimeSec
+    );
+    if (txt) return { kind: 'text', id: txt.id };
+    const gfx = (project.graphicOverlays ?? []).find(
+      (g) => ridePlayheadSec >= g.startTimeSec && ridePlayheadSec <= g.endTimeSec
+    );
+    if (gfx) return { kind: 'graphic', id: gfx.id };
+    const ov = (project.overlayVideoClips ?? []).find(
+      (o) => ridePlayheadSec >= o.startTimeSec && ridePlayheadSec <= o.endTimeSec
+    );
+    if (ov) return { kind: 'overlayVideo', id: ov.id };
+    const ea = (project.extraAudioClips ?? []).find(
+      (a) => playheadSec >= a.startTimeSec && playheadSec <= a.endTimeSec
+    );
+    if (ea) return { kind: 'extraAudio', id: ea.id };
+    const p = placements.find(
+      (pl) => ridePlayheadSec >= pl.timelineStartSec && ridePlayheadSec <= pl.timelineEndSec
+    );
+    if (p) return { kind: 'clip', id: p.clip.id };
+    if (project.audio.musicUrl) return { kind: 'music' };
+    return null;
+  };
+
+  const handleClipStartAtPlayhead = () => {
+    const target = resolveTargetAtPlayhead();
+    if (!target) {
+      notify('Place the cursor inside a clip, tracker, graphic, or audio item first.');
+      return;
+    }
+    const minSpan = 0.25;
+
+    if (target.kind === 'clip') {
+      const p = placements.find((pl) => pl.clip.id === target.id);
+      if (!p) return;
+      const localTl = ridePlayheadSec - p.timelineStartSec;
+      if (localTl <= 0.05 || p.timelineDurationSec - localTl < minSpan) {
+        notify('Move the cursor inside the selected video clip to clip its start.');
+        return;
+      }
+      const nextTrimStart = p.clip.trimStartSec + localTl * p.clip.speedMultiplier;
+      handleTrimClip(p.clip.id, Number(nextTrimStart.toFixed(3)), p.clip.trimEndSec);
+      notify(`Clipped video "${p.clip.name}" start to cursor.`);
+      return;
+    }
+    if (target.kind === 'tracker') {
+      const tr = project.riderTrackers.find((t) => t.id === target.id);
+      if (!tr || ridePlayheadSec >= tr.endTimeSec - minSpan) {
+        notify('Place cursor before the tracker end to clip its start.');
+        return;
+      }
+      handleTrimTracker(tr.id, Number(Math.max(0, ridePlayheadSec).toFixed(3)), tr.endTimeSec);
+      notify(`Clipped tracker "${tr.riderName}" start to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'text') {
+      const txt = project.textOverlays.find((t) => t.id === target.id);
+      if (!txt || ridePlayheadSec >= txt.endTimeSec - minSpan) {
+        notify('Place cursor before the text end to clip its start.');
+        return;
+      }
+      handleTrimText(txt.id, Number(Math.max(0, ridePlayheadSec).toFixed(3)), txt.endTimeSec);
+      notify(`Clipped text start to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'graphic') {
+      const gfx = (project.graphicOverlays ?? []).find((g) => g.id === target.id);
+      if (!gfx || ridePlayheadSec >= gfx.endTimeSec - minSpan) {
+        notify('Place cursor before the graphic end to clip its start.');
+        return;
+      }
+      handleTrimGraphic(gfx.id, Number(Math.max(0, ridePlayheadSec).toFixed(3)), gfx.endTimeSec);
+      notify(`Clipped graphic "${gfx.name}" start to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'overlayVideo') {
+      const ov = (project.overlayVideoClips ?? []).find((o) => o.id === target.id);
+      if (!ov || ridePlayheadSec >= ov.endTimeSec - minSpan) {
+        notify('Place cursor before the overlay video end to clip its start.');
+        return;
+      }
+      handleTrimOverlayVideo(ov.id, Number(Math.max(0, ridePlayheadSec).toFixed(3)), ov.endTimeSec);
+      notify(`Clipped overlay video "${ov.name}" start to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'extraAudio') {
+      const ea = (project.extraAudioClips ?? []).find((a) => a.id === target.id);
+      if (!ea || playheadSec >= ea.endTimeSec - minSpan) {
+        notify('Place cursor before the audio clip end to clip its start.');
+        return;
+      }
+      handleTrimExtraAudio(ea.id, Number(Math.max(0, playheadSec).toFixed(3)), ea.endTimeSec);
+      notify(`Clipped audio "${ea.name}" start to ${playheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'music') {
+      const mEnd = Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec);
+      if (playheadSec >= mEnd - minSpan) {
+        notify('Place cursor before the music end to clip its start.');
+        return;
+      }
+      handleTrimMusic(Math.max(0, playheadSec), mEnd);
+      notify(`Clipped Music (A2) start to ${playheadSec.toFixed(2)}s.`);
+    }
+  };
+
+  const handleClipEndAtPlayhead = () => {
+    const target = resolveTargetAtPlayhead();
+    if (!target) {
+      notify('Place the cursor inside a clip, tracker, graphic, or audio item first.');
+      return;
+    }
+    const minSpan = 0.25;
+
+    if (target.kind === 'clip') {
+      const p = placements.find((pl) => pl.clip.id === target.id);
+      if (!p) return;
+      const localTl = ridePlayheadSec - p.timelineStartSec;
+      if (localTl < minSpan || localTl >= p.timelineDurationSec - 0.05) {
+        notify('Move the cursor inside the selected video clip to clip its end.');
+        return;
+      }
+      const nextTrimEnd = p.clip.trimStartSec + localTl * p.clip.speedMultiplier;
+      handleTrimClip(p.clip.id, p.clip.trimStartSec, Number(nextTrimEnd.toFixed(3)));
+      notify(`Clipped video "${p.clip.name}" end to cursor.`);
+      return;
+    }
+    if (target.kind === 'tracker') {
+      const tr = project.riderTrackers.find((t) => t.id === target.id);
+      if (!tr || ridePlayheadSec <= tr.startTimeSec + minSpan) {
+        notify('Place cursor after the tracker start to clip its end.');
+        return;
+      }
+      handleTrimTracker(tr.id, tr.startTimeSec, Number(Math.min(totalDurationSec, ridePlayheadSec).toFixed(3)));
+      notify(`Clipped tracker "${tr.riderName}" end to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'text') {
+      const txt = project.textOverlays.find((t) => t.id === target.id);
+      if (!txt || ridePlayheadSec <= txt.startTimeSec + minSpan) {
+        notify('Place cursor after the text start to clip its end.');
+        return;
+      }
+      handleTrimText(txt.id, txt.startTimeSec, Number(Math.min(totalDurationSec, ridePlayheadSec).toFixed(3)));
+      notify(`Clipped text end to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'graphic') {
+      const gfx = (project.graphicOverlays ?? []).find((g) => g.id === target.id);
+      if (!gfx || ridePlayheadSec <= gfx.startTimeSec + minSpan) {
+        notify('Place cursor after the graphic start to clip its end.');
+        return;
+      }
+      handleTrimGraphic(gfx.id, gfx.startTimeSec, Number(Math.min(totalDurationSec, ridePlayheadSec).toFixed(3)));
+      notify(`Clipped graphic "${gfx.name}" end to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'overlayVideo') {
+      const ov = (project.overlayVideoClips ?? []).find((o) => o.id === target.id);
+      if (!ov || ridePlayheadSec <= ov.startTimeSec + minSpan) {
+        notify('Place cursor after the overlay video start to clip its end.');
+        return;
+      }
+      handleTrimOverlayVideo(ov.id, ov.startTimeSec, Number(Math.min(totalDurationSec, ridePlayheadSec).toFixed(3)));
+      notify(`Clipped overlay video "${ov.name}" end to ${ridePlayheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'extraAudio') {
+      const ea = (project.extraAudioClips ?? []).find((a) => a.id === target.id);
+      if (!ea || playheadSec <= ea.startTimeSec + minSpan) {
+        notify('Place cursor after the audio clip start to clip its end.');
+        return;
+      }
+      handleTrimExtraAudio(ea.id, ea.startTimeSec, Number(Math.min(fullTimelineSec, playheadSec).toFixed(3)));
+      notify(`Clipped audio "${ea.name}" end to ${playheadSec.toFixed(2)}s.`);
+      return;
+    }
+    if (target.kind === 'music') {
+      const mStart = Math.max(0, project.audio.musicStartSec ?? 0);
+      if (playheadSec <= mStart + minSpan) {
+        notify('Place cursor after the music start to clip its end.');
+        return;
+      }
+      handleTrimMusic(mStart, Math.min(fullTimelineSec, playheadSec));
+      notify(`Clipped Music (A2) end to ${playheadSec.toFixed(2)}s.`);
+    }
+  };
+
+  const handleSplitAtPlayhead = () => {
+    const target = resolveTargetAtPlayhead();
+    if (!target) {
+      notify('Place the cursor over an item to split it.');
+      return;
+    }
+    if (target.kind === 'clip') {
+      handleSplitClipAt(target.id, ridePlayheadSec);
+    } else if (
+      target.kind === 'tracker' ||
+      target.kind === 'text' ||
+      target.kind === 'graphic' ||
+      target.kind === 'overlayVideo'
+    ) {
+      handleSplitItemAt(target.kind, target.id, ridePlayheadSec);
+    } else if (target.kind === 'extraAudio') {
+      handleSplitItemAt('extraAudio', target.id, playheadSec);
+    } else if (target.kind === 'music') {
+      handleSplitItemAt('music', 'music', playheadSec);
+    }
+  };
+
+  const handleAutoTrackRider = async (trackerId: string, trackerOverride?: RiderTracker) => {
+    const tracker =
+      trackerOverride ?? project.riderTrackers.find((t) => t.id === trackerId) ?? null;
+    if (!tracker) return;
+
+    autoTrackAbortRef.current?.abort();
+    const controller = new AbortController();
+    autoTrackAbortRef.current = controller;
+
+    setIsPlaying(false);
+    setAutoTrackBusyId(tracker.id);
+    setAutoTrackProgress({ pct: 4, label: 'Locking onto rider...' });
+
+    try {
+      const result = await autoTrackRiderFromSingleKeyframe({
+        tracker,
+        clips: project.clips,
+        videoElements: videoElementsRef.current,
+        ride,
+        syncOffsetMs: project.syncOffsetMs,
+        signal: controller.signal,
+        onProgress: (p, label) => {
+          setAutoTrackProgress({ pct: Math.round(p * 100), label });
+        },
+      });
+      if (controller.signal.aborted) return;
+
+      setProject((prev) => ({
+        ...prev,
+        riderTrackers: prev.riderTrackers.map((t) =>
+          t.id === tracker.id
+            ? {
+                ...t,
+                keyframes: result.keyframes,
+                anchorKeyframe: result.anchorKeyframe,
+                easing: t.easing ?? 'cubic-bezier',
+                autoTrack: true,
+                autoTracked: true,
+              }
+            : t
+        ),
+      }));
+      setVideoFrameTick((t) => t + 1);
+      notify(
+        result.usedOpticalVideo
+          ? `Auto-tracked ${tracker.riderName} across video (${result.keyframes.length} smooth Bezier waypoints).`
+          : `Auto-tracked ${tracker.riderName} with 1-keyframe Bezier motion (${result.keyframes.length} waypoints).`
+      );
+    } catch {
+      notify('Auto-tracking interrupted — you can retry from the Inspector.');
+    } finally {
+      if (autoTrackAbortRef.current === controller) {
+        autoTrackAbortRef.current = null;
+      }
+      setAutoTrackBusyId(null);
+      setAutoTrackProgress(null);
+    }
   };
 
   const pickNextFreeLane = (
@@ -2364,6 +3601,7 @@ export default function App() {
     const idx = project.riderTrackers.length;
     const x = Math.min(0.82, 0.34 + (idx % 4) * 0.14);
     const y = Math.min(0.75, 0.44 + (Math.floor(idx / 4) % 3) * 0.12);
+    const anchor = { timeSec: Number(start.toFixed(2)), x, y };
     const newTracker: RiderTracker = {
       id: `trk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       riderName: `RIDER ${idx + 1}`,
@@ -2375,18 +3613,18 @@ export default function App() {
       pointerLength: 48,
       dotStyle: 'ring',
       pillOpacity: 0.9,
-      smoothing: 0.7,
-      keyframes: [
-        { timeSec: Number(start.toFixed(2)), x, y },
-        { timeSec: Number(Math.max(start + 1, end).toFixed(2)), x: Math.min(0.92, x + 0.03), y },
-      ],
+      smoothing: 0.75,
+      easing: 'cubic-bezier',
+      autoTrack: true,
+      anchorKeyframe: anchor,
+      keyframes: [anchor],
     };
     setProject((prev) => ({
       ...prev,
       riderTrackers: [...prev.riderTrackers, newTracker],
     }));
     setSelection({ kind: 'tracker', id: newTracker.id });
-    notify(`Stacked ${newTracker.riderName} tracker on Track V2.`);
+    notify(`Added 1-keyframe auto-tracking ${newTracker.riderName} on Track V2.`);
   };
 
   const handleAddOverlayVideoFiles = (files: FileList | File[]) => {
@@ -2660,26 +3898,32 @@ export default function App() {
   };
 
   const handleCreateTrackerAt = (x: number, y: number) => {
+    const activePlacement = placements.find(
+      (pl) => ridePlayheadSec >= pl.timelineStartSec && ridePlayheadSec <= pl.timelineEndSec
+    );
+    const startSec = activePlacement
+      ? Math.max(activePlacement.timelineStartSec, Math.max(0, ridePlayheadSec - 1))
+      : Math.max(0, ridePlayheadSec);
+    const endSec = activePlacement
+      ? Math.min(activePlacement.timelineEndSec, Math.max(startSec + 2, ridePlayheadSec + 8))
+      : Math.min(totalDurationSec, ridePlayheadSec + 8);
+    const anchor = { timeSec: Number(Math.max(0, ridePlayheadSec).toFixed(2)), x, y };
     const newTracker: RiderTracker = {
       id: `trk-${Date.now()}`,
       riderName: 'RIDER ' + (project.riderTrackers.length + 1),
       subLabel: 'PELOTON',
       showLiveMetrics: true,
-      startTimeSec: Math.max(0, ridePlayheadSec),
-      endTimeSec: Math.min(totalDurationSec, ridePlayheadSec + 8),
+      startTimeSec: Number(startSec.toFixed(2)),
+      endTimeSec: Number(Math.max(startSec + 1, endSec).toFixed(2)),
       color: '#F59E0B',
       pointerLength: 48,
       dotStyle: 'ring',
       pillOpacity: 0.9,
-      smoothing: 0.7,
-      keyframes: [
-        { timeSec: Math.max(0, ridePlayheadSec), x, y },
-        {
-          timeSec: Math.min(totalDurationSec, ridePlayheadSec + 8),
-          x: Math.min(0.95, x + 0.02),
-          y,
-        },
-      ],
+      smoothing: 0.75,
+      easing: 'cubic-bezier',
+      autoTrack: true,
+      anchorKeyframe: anchor,
+      keyframes: [anchor],
     };
     setProject((prev) => ({
       ...prev,
@@ -2687,7 +3931,8 @@ export default function App() {
     }));
     setSelection({ kind: 'tracker', id: newTracker.id });
     setActiveTool('select');
-    notify('Pinned moving rider tracker on track V2.');
+    notify('Pinned 1-keyframe rider tracker — auto-tracking rider across clip...');
+    void handleAutoTrackRider(newTracker.id, newTracker);
   };
 
   const handleDragTracker = (id: string, x: number, y: number) => {
@@ -2695,6 +3940,10 @@ export default function App() {
       ...prev,
       riderTrackers: prev.riderTrackers.map((tr) => {
         if (tr.id !== id) return tr;
+        if (tr.keyframes.length <= 1 && tr.autoTrack) {
+          const single = { timeSec: Number(ridePlayheadSec.toFixed(2)), x, y };
+          return { ...tr, anchorKeyframe: single, keyframes: [single] };
+        }
         const nearIdx = tr.keyframes.findIndex(
           (k) => Math.abs(k.timeSec - ridePlayheadSec) < 0.35
         );
@@ -2740,13 +3989,20 @@ export default function App() {
   };
 
   const handleJumpToIntroSlate = () => {
-    const dur = Math.max(2, project.introSlate?.durationSec || 3);
     if (!project.introSlate?.enabled) {
       handleUpdateIntroSlate({ enabled: true });
     }
-    setIsPlaying(false);
-    setPlayheadSec(Math.max(0.4, dur * 0.55));
-    notify('Previewing Peloton Roll-Call Intro Slate.');
+    if (introAudioHandleRef.current) {
+      introAudioHandleRef.current.stop();
+      introAudioHandleRef.current = null;
+    }
+    const ctx = ensureAudioGraph();
+    if (ctx && ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    setPlayheadSec(0);
+    setIsPlaying(true);
+    notify('Playing Velong Community Intro with 72T Freewheel & Drop Beat!');
   };
 
   const handleAddGroupRider = () => {
@@ -2789,31 +4045,65 @@ export default function App() {
       const baseAvgW = Math.max(120, ride.summary.avgPowerW || 240);
       const teammateAvgW = Math.max(100, parsed.summary.avgPowerW || 225);
       const offsetPct = Number((((teammateAvgW - baseAvgW) / baseAvgW) * 100).toFixed(1));
-      const cleanName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 18);
-      const tag = cleanName
-        .split(/\s+/)
-        .map((w) => w[0]?.toUpperCase())
-        .join('')
-        .slice(0, 3) || 'FIT';
-      const palette = ['#38BDF8', '#22C55E', '#E5731B', '#F43F5E', '#A855F7'];
+      const extractedName = extractRiderNameFromFitFilename(file.name);
+      const existingRoster = (project.introSlate?.roster ?? []).filter(
+        (n) => n.trim() && n.trim().toUpperCase() !== 'VELONG PELOTON'
+      );
+      const rosterMatchIdx = findBestRosterMatchIndex(file.name, existingRoster);
+      const resolvedName =
+        (rosterMatchIdx >= 0 ? existingRoster[rosterMatchIdx] : extractedName) || 'Teammate';
+      const tag =
+        resolvedName
+          .split(/\s+/)
+          .map((w) => w[0]?.toUpperCase())
+          .join('')
+          .slice(0, 3) || 'GPX';
+      const palette = ['#38BDF8', '#22C55E', '#E5731B', '#F43F5E', '#A855F7', '#FACC15', '#14B8A6'];
       const idx = (project.groupRiders ?? []).length;
       const entry: GroupRiderEntry = {
         id: `gr-fit-${Date.now().toString(36)}`,
-        name: cleanName || 'Teammate',
+        name: resolvedName,
         tag,
         color: palette[idx % palette.length],
         powerOffsetPct: offsetPct,
-        speedOffsetKph: Number(((parsed.summary.avgSpeedKph || 32) - (ride.summary.avgSpeedKph || 32)).toFixed(1)),
+        speedOffsetKph: Number(
+          ((parsed.summary.avgSpeedKph || 32) - (ride.summary.avgSpeedKph || 32)).toFixed(1)
+        ),
         weightKg: 70,
         telemetry: parsed,
       };
-      setProject((prev) => ({
-        ...prev,
-        hud: { ...prev.hud, showLeaderboard: true },
-        groupRiders: [...(prev.groupRiders ?? []), entry],
-      }));
+      setProject((prev) => {
+        const curRiders = prev.groupRiders ?? [];
+        const matchKey = normalizeRiderMatchKey(resolvedName);
+        const existingGroupIdx = curRiders.findIndex(
+          (r) => !r.isPrimary && normalizeRiderMatchKey(r.name) === matchKey
+        );
+        const nextGroupRiders =
+          existingGroupIdx >= 0
+            ? curRiders.map((r, i) => (i === existingGroupIdx ? { ...entry, id: r.id, color: r.color } : r))
+            : [...curRiders, entry];
+
+        const curRoster = (prev.introSlate?.roster ?? []).filter(
+          (n) => n.trim() && n.trim().toUpperCase() !== 'VELONG PELOTON'
+        );
+        const alreadyOnRoster = curRoster.some((n) => normalizeRiderMatchKey(n) === matchKey);
+        const nextRoster =
+          alreadyOnRoster || curRoster.length >= 12 ? curRoster : [...curRoster, resolvedName];
+
+        return {
+          ...prev,
+          hud: { ...prev.hud, showLeaderboard: true },
+          groupRiders: nextGroupRiders,
+          introSlate: prev.introSlate
+            ? {
+                ...prev.introSlate,
+                roster: nextRoster.length > 0 ? nextRoster : prev.introSlate.roster,
+              }
+            : prev.introSlate,
+        };
+      });
       notify(
-        `Synced teammate "${entry.name}" (${Math.round(teammateAvgW)}W avg) to Peloton Leaderboard.`
+        `Linked ${parsed.sourceFormat} "${file.name}" → ${resolvedName} (${Math.round(teammateAvgW)}W avg) on Peloton Leaderboard.`
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not parse teammate telemetry file.');
@@ -2977,7 +4267,7 @@ export default function App() {
     }
     setIsPlaying(false);
     setSelection({ kind: 'mvr' });
-    setPlayheadSec(introDurationSec + totalDurationSec + dur * 0.55);
+    setPlayheadSec(mvrStartSec + dur * 0.55);
     notify('Editing Most Valuable Rider card (live preview on stage).');
   };
 
@@ -3005,7 +4295,7 @@ export default function App() {
     }
     setIsPlaying(false);
     setSelection({ kind: 'outro' });
-    setPlayheadSec(introDurationSec + totalDurationSec + mvrDurationSec + dur * 0.55);
+    setPlayheadSec(outroStartSec + dur * 0.55);
     notify('Editing Ride Summary Outro card (live preview on stage).');
   };
 
@@ -3431,7 +4721,11 @@ export default function App() {
       project.clips.some((c) => c.sourceType === 'file') ||
       Boolean(project.audio.musicUrl) ||
       (project.overlayVideoClips?.length ?? 0) > 0 ||
-      (project.extraAudioClips?.length ?? 0) > 0;
+      (project.extraAudioClips?.length ?? 0) > 0 ||
+      Boolean(
+        project.introSlate?.enabled &&
+          (project.introSlate?.soundMode ?? 'freewheel-drop') !== 'off'
+      );
     const shouldMuxAudio =
       opts.includeAudio && opts.mode === 'composited' && hasRealAudioSources;
 
@@ -3492,34 +4786,54 @@ export default function App() {
       if (e.data && e.data.size > 0) chunks.push(e.data);
     };
 
-    const exportIntroDur =
-      opts.mode === 'composited' && project.introSlate?.enabled
-        ? Math.max(2, project.introSlate.durationSec || 3)
-        : 0;
-    const exportMvrDur =
-      opts.mode === 'composited' && project.mvrCard?.enabled
-        ? Math.max(2, project.mvrCard.durationSec || 4)
-        : 0;
-    const exportOutroDur =
-      opts.includeOutro && opts.mode === 'composited'
-        ? Math.max(2, project.outroCard?.durationSec || 4)
-        : 0;
-    const totalRenderSec = exportIntroDur + totalDurationSec + exportMvrDur + exportOutroDur;
+    const exportCards = computeSequenceCardsLayout(project, totalDurationSec, {
+      enableIntro: opts.mode === 'composited' && Boolean(project.introSlate?.enabled),
+      enableMvr: opts.mode === 'composited' && Boolean(project.mvrCard?.enabled),
+      enableOutro: opts.includeOutro && opts.mode === 'composited',
+    });
+    const exportIntroDur = exportCards.introDur;
+    const exportMvrDur = exportCards.mvrDur;
+    const exportMvrStart = exportCards.mvrStartSec;
+    const exportMvrEnd = exportCards.mvrEndSec;
+    const exportOutroDur = exportCards.outroDur;
+    const exportOutroStart = exportCards.outroStartSec;
+    const exportOutroEnd = exportCards.outroEndSec;
+    const totalRenderSec = exportCards.fullTimelineSec;
     const frameIntervalMs = 1000 / opts.fps;
     const totalFrames = Math.max(1, Math.ceil(totalRenderSec * opts.fps));
 
-    // Start music element if muxing audio
+    // Prepare music element if muxing audio (starts when tSec enters [musicStartSec, musicEndSec))
     const musicEl = musicAudioRef.current;
+    const exportMusicStart = Math.max(0, project.audio.musicStartSec ?? 0);
+    const exportMusicEnd = Math.min(totalRenderSec, project.audio.musicEndSec ?? totalRenderSec);
+    const exportMusicTrim = Math.max(0, project.audio.musicTrimStartSec ?? 0);
     if (shouldMuxAudio && musicEl && project.audio.musicUrl) {
       try {
-        musicEl.currentTime = 0;
-        await musicEl.play().catch(() => {});
+        musicEl.pause();
+        musicEl.currentTime = exportMusicTrim;
       } catch {
         // ignore
       }
     }
 
     recorder.start(250);
+    let exportIntroAudio: VelongIntroAudioHandle | null = null;
+    if (
+      shouldMuxAudio &&
+      exportIntroDur > 0 &&
+      (project.introSlate?.soundMode ?? 'freewheel-drop') !== 'off' &&
+      audioCtxRef.current &&
+      masterGainRef.current
+    ) {
+      exportIntroAudio = startVelongIntroAudio(
+        audioCtxRef.current,
+        masterGainRef.current,
+        exportIntroDur,
+        project.introSlate?.soundMode ?? 'freewheel-drop',
+        0,
+        Math.max(0.5, project.audio.a2Volume || 0.85)
+      );
+    }
     const modeLabel =
       opts.mode === 'transparent-alpha'
         ? 'Transparent Alpha'
@@ -3528,6 +4842,16 @@ export default function App() {
         : shouldMuxAudio
         ? 'Composited + Mixed Audio'
         : 'Composited';
+    if (exportIntroDur > 0 || exportOutroDur > 0) {
+      setExportStatus('Loading detailed ride map tiles for Intro & Outro...');
+      await preloadRideOverviewTiles(
+        ride,
+        project.hud.mapLayer,
+        Math.round(w * 0.78),
+        Math.round(h * 0.32)
+      );
+    }
+
     setExportStatus(`Rendering ${w}×${h} @ ${opts.fps}fps (${modeLabel})...`);
 
     const startWall = performance.now();
@@ -3538,37 +4862,63 @@ export default function App() {
 
         const tSec = Math.min(totalRenderSec, f / opts.fps);
         const inIntroSlate = exportIntroDur > 0 && tSec < exportIntroDur;
-        const rideElapsed = Math.max(0, tSec - exportIntroDur);
-        const inMvrCard =
-          exportMvrDur > 0 &&
-          rideElapsed > totalDurationSec &&
-          rideElapsed <= totalDurationSec + exportMvrDur;
         const inOutro =
-          exportOutroDur > 0 && rideElapsed > totalDurationSec + exportMvrDur;
+          exportOutroDur > 0 && tSec >= exportOutroStart && tSec <= exportOutroEnd;
+        const inMvrCard =
+          !inOutro && exportMvrDur > 0 && tSec >= exportMvrStart && tSec <= exportMvrEnd;
         const inSlateOrEndCard = inIntroSlate || inMvrCard || inOutro;
-        const vidTime = Math.max(0, Math.min(rideElapsed, totalDurationSec));
+        const rawRideSec = tSec - exportIntroDur;
+        const vidTime = Math.max(0, Math.min(rawRideSec, totalDurationSec));
 
-        // Apply smooth A2 music fade-in / fade-out during muxed audio export
+        // Sync Music A2 trimmed window & smooth fade-in / fade-out during muxed audio export
+        if (shouldMuxAudio && musicEl && project.audio.musicUrl) {
+          const inMusicWindow = tSec >= exportMusicStart && tSec < exportMusicEnd;
+          if (inMusicWindow) {
+            const musicDur = Math.max(1, Number.isFinite(musicEl.duration) && musicEl.duration > 0 ? musicEl.duration : 60);
+            const targetM = (exportMusicTrim + (tSec - exportMusicStart)) % musicDur;
+            if (musicEl.paused) {
+              try {
+                musicEl.currentTime = targetM;
+              } catch {
+                // ignore
+              }
+              musicEl.play().catch(() => {});
+            } else if (Math.abs(musicEl.currentTime - targetM) > 0.45) {
+              try {
+                musicEl.currentTime = targetM;
+              } catch {
+                // ignore
+              }
+            }
+          } else if (!musicEl.paused) {
+            musicEl.pause();
+          }
+        }
         if (shouldMuxAudio && a2GainRef.current) {
           const a2EffectiveMuted =
             project.audio.a2Muted || (project.audio.a1Solo && !project.audio.a2Solo);
           const baseA2 = a2EffectiveMuted ? 0 : project.audio.a2Volume;
           const fadeIn = project.audio.musicFadeInSec ?? 0;
           const fadeOut = project.audio.musicFadeOutSec ?? 0;
-          let fadeMult = 1;
-          if (fadeIn > 0 && tSec < fadeIn) {
-            fadeMult = Math.min(fadeMult, Math.max(0, tSec / fadeIn));
+          const elapsedM = tSec - exportMusicStart;
+          const remM = exportMusicEnd - tSec;
+          let fadeMult = tSec >= exportMusicStart && tSec < exportMusicEnd ? 1 : 0;
+          if (fadeMult > 0 && fadeIn > 0 && elapsedM < fadeIn) {
+            fadeMult = Math.min(fadeMult, Math.max(0, elapsedM / fadeIn));
           }
-          if (fadeOut > 0 && totalRenderSec - tSec < fadeOut) {
-            fadeMult = Math.min(fadeMult, Math.max(0, (totalRenderSec - tSec) / fadeOut));
+          if (fadeMult > 0 && fadeOut > 0 && remM < fadeOut) {
+            fadeMult = Math.min(fadeMult, Math.max(0, remM / fadeOut));
           }
           a2GainRef.current.gain.value = baseA2 * fadeMult;
         }
 
         // Sync active file-based video clip + stacked overlay videos
-        const activeP = placements.find(
-          (pl) => vidTime >= pl.timelineStartSec && vidTime < pl.timelineEndSec
-        );
+        const activeP =
+          rawRideSec >= 0
+            ? placements.find(
+                (pl) => rawRideSec >= pl.timelineStartSec && rawRideSec < pl.timelineEndSec
+              )
+            : undefined;
         videoElementsRef.current.forEach((vEl, clipId) => {
           const ovClip = (project.overlayVideoClips ?? []).find((ov) => ov.id === clipId);
           if (ovClip) {
@@ -3613,7 +4963,7 @@ export default function App() {
             const aEl = extraAudioElsRef.current.get(ea.id);
             if (!aEl) return;
             if (!ea.muted && tSec >= ea.startTimeSec && tSec < ea.endTimeSec) {
-              const localTarget = Math.max(0, tSec - ea.startTimeSec);
+              const localTarget = Math.max(0, (ea.trimStartSec ?? 0) + (tSec - ea.startTimeSec));
               if (aEl.paused) {
                 try {
                   aEl.currentTime = Math.min(aEl.duration || localTarget, localTarget);
@@ -3668,7 +5018,7 @@ export default function App() {
             ctx,
             width: w,
             height: h,
-            timelineSec: vidTime,
+            timelineSec: rawRideSec,
             clips: project.clips,
             v1Visible: project.trackMeta.v1Visible,
             videoElements: videoElementsRef.current,
@@ -3684,7 +5034,7 @@ export default function App() {
               ride,
               project.hud,
               project.mvrCard,
-              Math.min(1, (rideElapsed - totalDurationSec) / exportMvrDur)
+              Math.min(1, Math.max(0, (tSec - exportMvrStart) / exportMvrDur))
             );
           } else if (inOutro) {
             renderOutroCard(
@@ -3693,34 +5043,18 @@ export default function App() {
               h,
               ride,
               project.hud,
-              Math.min(1, (rideElapsed - totalDurationSec - exportMvrDur) / exportOutroDur),
+              Math.min(1, Math.max(0, (tSec - exportOutroStart) / exportOutroDur)),
               project.outroCard
             );
           } else {
-            const evalSample = evaluateTelemetryAtTimelineTime(
-              vidTime,
-              project.clips,
-              ride,
-              project.hud.showGhostComparison ? ghostRide : null,
-              project.syncOffsetMs,
-              project.hud.smoothingSec,
-              project.hud.privacyZoneMeters,
-              project.driftPins,
-              project.customLapMarkersSec,
-              {
-                riderWeightKg: project.hud.riderWeightKg,
-                cleanSensorGlitches: project.hud.cleanSensorGlitches,
-                segments: project.segments,
-                hudFadeRanges: project.hudFadeRanges,
-              }
-            );
+            const hasActiveV1Clip = Boolean(activeP);
 
             // Render stacked overlay videos + Rear-Cam PiP beneath HUD layer
             renderOverlayVideos({
               ctx,
               width: w,
               height: h,
-              timelineSec: vidTime,
+              timelineSec: rawRideSec,
               overlayVideos: project.overlayVideoClips,
               videoElements: videoElementsRef.current,
               v1Visible: project.trackMeta.v1Visible,
@@ -3728,39 +5062,68 @@ export default function App() {
               transparentMode: opts.mode === 'transparent-alpha',
             });
 
-            renderRearCamPip({
-              ctx,
-              width: w,
-              height: h,
-              timelineSec: vidTime,
-              rearCam: project.rearCam,
-              rearVideoEl: rearVideoRef.current,
-              chromaKeyMode: opts.mode === 'chroma-key',
-              transparentMode: opts.mode === 'transparent-alpha',
-            });
+            if (hasActiveV1Clip) {
+              const evalSample = evaluateTelemetryAtTimelineTime(
+                vidTime,
+                project.clips,
+                ride,
+                project.hud.showGhostComparison ? ghostRide : null,
+                project.syncOffsetMs,
+                project.hud.smoothingSec,
+                project.hud.privacyZoneMeters,
+                project.driftPins,
+                project.customLapMarkersSec,
+                {
+                  riderWeightKg: project.hud.riderWeightKg,
+                  cleanSensorGlitches: project.hud.cleanSensorGlitches,
+                  segments: project.segments,
+                  hudFadeRanges: project.hudFadeRanges,
+                }
+              );
 
-            renderHudLayer({
-              ctx,
-              width: w,
-              height: h,
-              aspectRatio: project.aspectRatio,
-              timelineSec: vidTime,
-              ride,
-              evaluated: evalSample,
-              hud: project.hud,
-              customStyle: activeCustomStyle,
-              riderTrackers: project.riderTrackers,
-              textOverlays: project.textOverlays,
-              locationWaypoints: project.locationWaypoints,
-              groupRiders: project.groupRiders,
-              sponsorPopups: project.sponsorPopups,
-              v2Visible: project.trackMeta.v2Visible,
-              v3Visible: project.trackMeta.v3Visible,
-              selectedItem: null,
-              isExporting: true,
-            });
+              renderRearCamPip({
+                ctx,
+                width: w,
+                height: h,
+                timelineSec: vidTime,
+                rearCam: project.rearCam,
+                rearVideoEl: rearVideoRef.current,
+                chromaKeyMode: opts.mode === 'chroma-key',
+                transparentMode: opts.mode === 'transparent-alpha',
+              });
+
+              renderHudLayer({
+                ctx,
+                width: w,
+                height: h,
+                aspectRatio: project.aspectRatio,
+                timelineSec: vidTime,
+                ride,
+                evaluated: evalSample,
+                hud: project.hud,
+                customStyle: activeCustomStyle,
+                riderTrackers: project.riderTrackers,
+                textOverlays: project.textOverlays,
+                locationWaypoints: project.locationWaypoints,
+                groupRiders: project.groupRiders,
+                sponsorPopups: project.sponsorPopups,
+                v2Visible: project.trackMeta.v2Visible,
+                v3Visible: project.trackMeta.v3Visible,
+                selectedItem: null,
+                isExporting: true,
+                totalDurationSec,
+              });
+            }
 
             renderGraphicOverlays({
+              ctx,
+              width: w,
+              height: h,
+              timelineSec: rawRideSec,
+              graphics: project.graphicOverlays,
+              v3Visible: project.trackMeta.v3Visible,
+            });
+          }
               ctx,
               width: w,
               height: h,
@@ -3780,6 +5143,10 @@ export default function App() {
         await new Promise((res) => setTimeout(res, waitMs));
       }
     } finally {
+      if (exportIntroAudio) {
+        exportIntroAudio.stop();
+        exportIntroAudio = null;
+      }
       videoElementsRef.current.forEach((v) => {
         if (!v.paused) v.pause();
       });
@@ -3978,6 +5345,14 @@ export default function App() {
           >
             <Plus className="h-3.5 w-3.5" />
             New Ride
+          </button>
+          <button
+            onClick={() => setTutorialModalOpen(true)}
+            title="Watch or download the interactive 7-chapter VeloStudio Pro video tutorial"
+            className="flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#111317] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-[#3892F3]/60 hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <PlayCircle className="h-3.5 w-3.5 text-[#3892F3]" />
+            Tutorial
           </button>
           <button
             onClick={() => setUpdateModalOpen(true)}
@@ -4259,6 +5634,9 @@ export default function App() {
             }))
           }
           onAddOrUpdateTrackerKeyframe={handleAddOrUpdateTrackerKeyframe}
+          onAutoTrackRider={(trackerId) => void handleAutoTrackRider(trackerId)}
+          autoTrackBusyId={autoTrackBusyId}
+          autoTrackProgress={autoTrackProgress}
           onDeleteTracker={(trackerId) => {
             setProject((prev) => ({
               ...prev,
@@ -4374,17 +5752,46 @@ export default function App() {
         activeTool={activeTool}
         selection={selection}
         draggingTransition={draggingTransition}
+        audioLevel01={audioLevel01}
+        inOutRange={inOutRange}
+        loopInOut={loopInOut}
+        onSetInOutRange={setInOutRange}
+        onToggleLoopInOut={() => setLoopInOut((l) => !l)}
         onSetTool={setActiveTool}
         onSeek={setPlayheadSec}
         onSelect={setSelection}
         onSplitClipAt={handleSplitClipAt}
         onTrimClip={handleTrimClip}
+        onSlipClip={handleSlipClip}
+        onRateStretchClip={handleRateStretchClip}
         onReorderClips={handleReorderClips}
+        onMoveClip={handleMoveClip}
+        onMoveCard={handleMoveCard}
+        onCloseV1Gap={handleCloseV1Gap}
         onTrimTracker={handleTrimTracker}
         onTrimText={handleTrimText}
         onTrimGraphic={handleTrimGraphic}
+        onTrimSponsor={handleTrimSponsor}
         onTrimOverlayVideo={handleTrimOverlayVideo}
         onTrimExtraAudio={handleTrimExtraAudio}
+        onTrimMusic={handleTrimMusic}
+        onResizeIntroDuration={(durationSec) => handleUpdateIntroSlate({ durationSec })}
+        onResizeMvrDuration={(durationSec) => handleUpdateMvrCard({ durationSec })}
+        onResizeOutroDuration={(durationSec) => handleUpdateOutroCard({ durationSec })}
+        onUpdateSegment={handleUpdateSegment}
+        onMoveMarker={handleMoveMarker}
+        onUpdateHudFadeRange={handleUpdateHudFadeRange}
+        onUpdateRearCamSync={handleUpdateRearCamSync}
+        onDropBinItemToTimeline={handleDropBinItemToTimeline}
+        onMoveItem={handleMoveItem}
+        onSplitItemAt={handleSplitItemAt}
+        onDeleteItem={handleDeleteItem}
+        onDuplicateItem={handleDuplicateItem}
+        onAutoTrackRider={(trackerId) => void handleAutoTrackRider(trackerId)}
+        onToggleItemMute={handleToggleItemMute}
+        onClipStartAtPlayhead={handleClipStartAtPlayhead}
+        onClipEndAtPlayhead={handleClipEndAtPlayhead}
+        onSplitAtPlayhead={handleSplitAtPlayhead}
         onQuickAddText={handleQuickAddText}
         onAddGraphicFiles={handleAddGraphicFiles}
         onQuickAddTracker={handleQuickAddTracker}
@@ -4406,12 +5813,23 @@ export default function App() {
         onUpdateAudio={(patch: Partial<AudioConfig>) =>
           setProject((prev) => ({ ...prev, audio: { ...prev.audio, ...patch } }))
         }
+        onUpdateSyncOffset={(ms: number) =>
+          setProject((prev) => ({ ...prev, syncOffsetMs: ms }))
+        }
         onAddMarkerAtPlayhead={handleMarkLapAtPlayhead}
         onOpenTransitionsPanel={() => setLeftTab('transitions')}
         onRenameSession={handleRenameSession}
         hasCopiedClip={hasCopiedClip}
         onCopyClip={() => handleCopyClip()}
         onPasteClip={handlePasteClip}
+      />
+
+      {/* COLLAPSIBLE D3 ELEVATION & SPEED PROFILE CHART */}
+      <TelemetryProfileChart
+        project={project}
+        ride={ride}
+        playheadSec={playheadSec}
+        onSeek={setPlayheadSec}
       />
 
       {/* MODALS */}
@@ -4475,6 +5893,17 @@ export default function App() {
         open={newProjectWizardOpen}
         onClose={() => setNewProjectWizardOpen(false)}
         onComplete={handleCompleteNewProjectWizard}
+      />
+
+      <TutorialVideoModal
+        open={tutorialModalOpen}
+        onClose={() => setTutorialModalOpen(false)}
+        onJumpAction={(action: TutorialQuickAction) => {
+          if (action === 'new-ride') setNewProjectWizardOpen(true);
+          else if (action === 'styles') setLeftTab('styles');
+          else if (action === 'transitions') setLeftTab('transitions');
+          else if (action === 'export') setExportModalOpen(true);
+        }}
       />
 
       {/* OFFLINE INDICATOR (PWA) */}

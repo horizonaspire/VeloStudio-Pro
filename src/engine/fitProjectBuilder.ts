@@ -115,7 +115,7 @@ export function formatRideClock(sec: number): string {
 
 export function cleanRideTitleFromFilename(raw: string): string {
   const base = raw
-    .replace(/\.(fit|gpx|tcx|mp4|mov|mkv|webm)$/i, '')
+    .replace(/\.(fitt|fit|gpx|tcx|mp4|mov|mkv|webm)$/i, '')
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -124,6 +124,103 @@ export function cleanRideTitleFromFilename(raw: string): string {
     .split(' ')
     .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : ''))
     .join(' ');
+}
+
+/**
+ * Extracts a clean rider name from a FIT/FITT/GPX filename (e.g. "Balo.FITT" -> "Balo").
+ */
+export function extractRiderNameFromFitFilename(filename: string): string {
+  const base = filename
+    .replace(/\.(fitt|fit|gpx|tcx)$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!base) return 'Rider';
+  return base
+    .split(' ')
+    .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ')
+    .slice(0, 26);
+}
+
+/**
+ * Case-insensitive alphanumeric key for matching roster names ("Balo") to FIT/GPX filenames ("Balo.FITT", "Balo.gpx").
+ */
+export function normalizeRiderMatchKey(nameOrFilename: string): string {
+  return nameOrFilename
+    .replace(/\.(fitt|fit|gpx|tcx)$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Matches a telemetry filename (.GPX, .FIT, .FITT, .TCX) against a list of peloton roster names.
+ * Supports exact normalized matches ("Balo.gpx" -> "Balo") and whole-word/token matches
+ * ("Balo_Sunday_Ride.gpx" or "Velong-Balo.gpx" -> "Balo"), preferring the longest match.
+ */
+export function findBestRosterMatchIndex(
+  filenameOrName: string,
+  rosterNames: string[]
+): number {
+  const stem = filenameOrName.replace(/\.(fitt|fit|gpx|tcx)$/i, '').trim();
+  const fullKey = normalizeRiderMatchKey(stem);
+  if (!fullKey) return -1;
+
+  // 1. Exact normalized match (e.g. "Balo.gpx" === "Balo", "Balo_Jr.gpx" === "Balo Jr")
+  const exactIdx = rosterNames.findIndex((name) => normalizeRiderMatchKey(name) === fullKey);
+  if (exactIdx >= 0) return exactIdx;
+
+  // 2. Token / phrase match (e.g. "Balo_Morning_Loop.gpx" or "2026-05-Balo.gpx" -> "Balo")
+  const fileTokens = stem
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+
+  let bestIdx = -1;
+  let bestScore = 0;
+
+  rosterNames.forEach((rawName, idx) => {
+    const rKey = normalizeRiderMatchKey(rawName);
+    if (rKey.length < 2) return;
+
+    const rTokens = rawName
+      .trim()
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+    if (rTokens.length === 0) return;
+
+    // Check contiguous token sequence match in filename
+    let matched = false;
+    if (rTokens.length <= fileTokens.length) {
+      for (let i = 0; i <= fileTokens.length - rTokens.length; i++) {
+        let allEqual = true;
+        for (let j = 0; j < rTokens.length; j++) {
+          if (fileTokens[i + j] !== rTokens[j]) {
+            allEqual = false;
+            break;
+          }
+        }
+        if (allEqual) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    // Fallback: filename starts with full normalized rider key (e.g. "Balo2026.gpx")
+    if (!matched && rKey.length >= 3 && fullKey.startsWith(rKey)) {
+      matched = true;
+    }
+
+    if (matched && rKey.length > bestScore) {
+      bestScore = rKey.length;
+      bestIdx = idx;
+    }
+  });
+
+  return bestIdx;
 }
 
 function classifyClimbCategory(distanceKm: number, avgGradePct: number, gainM: number): string {
@@ -320,7 +417,8 @@ export function generateIntroFromFit(
   ride: RideTelemetry,
   projectName: string,
   units: UnitSystem,
-  clubLabel = 'VELONG COMMUNITY'
+  clubLabel = 'VELONG COMMUNITY',
+  roster?: string[]
 ): IntroSlateConfig {
   const isImp = units === 'imperial';
   const distText = isImp
@@ -368,13 +466,15 @@ export function generateIntroFromFit(
 
   return {
     enabled: true,
-    durationSec: 3,
+    durationSec: 7,
     rideTitle: projectName.toUpperCase(),
     dateLabel: `${clubLabel} · ${dateStr}`,
     routeLabel: `${distText} · ${gainText} · ${maxAltText}`,
     weatherLabel: weatherParts.join(' · '),
-    roster: ['VELONG PELOTON'],
+    roster: roster && roster.length > 0 ? roster.slice(0, 12) : ['VELONG PELOTON'],
     showFtSponsor: true,
+    style: 'velong-hype',
+    soundMode: 'freewheel-drop',
   };
 }
 
@@ -835,8 +935,11 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
     groupRiders: [
       {
         id: 'rider-primary',
-        name: mvrCard.riderName || 'VELONG RIDER',
-        tag: 'VELONG',
+        name:
+          (introSlate.roster?.[0] && introSlate.roster[0] !== 'VELONG PELOTON'
+            ? introSlate.roster[0]
+            : mvrCard.riderName) || 'VELONG RIDER',
+        tag: 'LEAD',
         color: hudKeep.accentColor,
         weightKg: hudKeep.riderWeightKg,
         isPrimary: true,

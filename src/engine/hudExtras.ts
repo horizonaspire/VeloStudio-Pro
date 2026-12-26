@@ -1,4 +1,5 @@
-import { getGradeColor, getPowerZone, getSpeedColor } from '../data/hudCatalog';
+import { getGradeColor, getPowerZone } from '../data/hudCatalog';
+import { drawDetailedRideOverviewMap } from './mapRenderer';
 import type {
   EvaluatedTelemetry,
   HudConfig,
@@ -1114,7 +1115,7 @@ export function drawProTelemetryCompanionStrip(h: HudExtraHelpers, topStackY: nu
 }
 
 /**
- * Animated Route Draw-In Overlay for the 4-second Ride Summary Outro Card (Relive / Flyover feel)
+ * Detailed Real-Map Animated Route Flyover for Intro & Outro Cards
  */
 export function drawAnimatedOutroRouteTrace(
   ctx: CanvasRenderingContext2D,
@@ -1126,113 +1127,5 @@ export function drawAnimatedOutroRouteTrace(
   hud: HudConfig,
   progress01: number
 ) {
-  const samples = ride.samples;
-  if (samples.length < 2) return;
-
-  const drawProg = Math.max(0.03, Math.min(1, progress01 / 0.72));
-  const endIdx = Math.max(1, Math.floor((samples.length - 1) * drawProg));
-
-  const padPx = 16;
-  const latSpan = Math.max(0.001, ride.bounds.maxLat - ride.bounds.minLat);
-  const lonSpan = Math.max(0.001, ride.bounds.maxLon - ride.bounds.minLon);
-
-  const proj = (lat: number, lon: number) => ({
-    px: x + padPx + ((lon - ride.bounds.minLon) / lonSpan) * (w - padPx * 2),
-    py: y + h - padPx - ((lat - ride.bounds.minLat) / latSpan) * (h - padPx * 2),
-  });
-
-  ctx.save();
-  // Subtle map panel frame
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, 10);
-  ctx.fillStyle = 'rgba(11, 15, 22, 0.88)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  // Subtle contour grid lines
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-  ctx.lineWidth = 1;
-  for (let gx = x + 36; gx < x + w; gx += 44) {
-    ctx.beginPath();
-    ctx.moveTo(gx, y + 6);
-    ctx.lineTo(gx, y + h - 6);
-    ctx.stroke();
-  }
-  for (let gy = y + 32; gy < y + h; gy += 36) {
-    ctx.beginPath();
-    ctx.moveTo(x + 6, gy);
-    ctx.lineTo(x + w - 6, gy);
-    ctx.stroke();
-  }
-
-  // Faint full planned route silhouette
-  ctx.beginPath();
-  const step = Math.max(1, Math.floor(samples.length / 100));
-  for (let i = 0; i < samples.length; i += step) {
-    const p = proj(samples[i].lat, samples[i].lon);
-    if (i === 0) ctx.moveTo(p.px, p.py);
-    else ctx.lineTo(p.px, p.py);
-  }
-  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-  ctx.lineWidth = 2.5;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-
-  // Animated progressive colored route draw-in
-  ctx.lineWidth = 3.8;
-  for (let i = 1; i <= endIdx; i++) {
-    const a = samples[i - 1];
-    const b = samples[i];
-    const pa = proj(a.lat, a.lon);
-    const pb = proj(b.lat, b.lon);
-    ctx.beginPath();
-    ctx.moveTo(pa.px, pa.py);
-    ctx.lineTo(pb.px, pb.py);
-    ctx.strokeStyle =
-      hud.routeColorMode === 'speed'
-        ? getSpeedColor(b.speedKph)
-        : hud.routeColorMode === 'power'
-        ? getPowerZone(b.powerW, hud.ftpWatts).color
-        : hud.routeColorMode === 'solid'
-        ? hud.accentColor
-        : getGradeColor(b.gradePct);
-    ctx.stroke();
-  }
-
-  // Start flag dot
-  const p0 = proj(samples[0].lat, samples[0].lon);
-  ctx.beginPath();
-  ctx.arc(p0.px, p0.py, 4, 0, Math.PI * 2);
-  ctx.fillStyle = '#22C55E';
-  ctx.fill();
-
-  // Animated glowing moving head
-  const cur = samples[endIdx];
-  const pHead = proj(cur.lat, cur.lon);
-  ctx.beginPath();
-  ctx.arc(pHead.px, pHead.py, 10, 0, Math.PI * 2);
-  ctx.fillStyle = `${hud.accentColor}44`;
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(pHead.px, pHead.py, 5.2, 0, Math.PI * 2);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.strokeStyle = hud.accentColor;
-  ctx.lineWidth = 2.4;
-  ctx.fill();
-  ctx.stroke();
-
-  // Corner caption
-  ctx.fillStyle = '#94A3B8';
-  ctx.font = '600 10px "JetBrains Mono", monospace';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
-  ctx.fillText(
-    `ROUTE FLYOVER · ${Math.round(drawProg * 100)}%`,
-    x + 12,
-    y + 10
-  );
-  ctx.restore();
+  drawDetailedRideOverviewMap(ctx, x, y, w, h, ride, hud, progress01);
 }

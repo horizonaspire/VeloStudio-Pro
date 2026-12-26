@@ -24,14 +24,18 @@ import {
   renderOutroCard,
   type StageHitBox,
 } from '../engine/hudRenderer';
-import { setMapTileUpdateListener } from '../engine/mapRenderer';
+import { preloadRideOverviewTiles, setMapTileUpdateListener } from '../engine/mapRenderer';
 import {
   renderGraphicOverlays,
   renderOverlayVideos,
   renderRearCamPip,
   renderVideoTrack,
 } from '../engine/stageCompositor';
-import { evaluateTelemetryAtTimelineTime } from '../engine/telemetryParser';
+import {
+  computeSequenceCardsLayout,
+  computeTimelinePlacements,
+  evaluateTelemetryAtTimelineTime,
+} from '../engine/telemetryParser';
 import type {
   AspectRatio,
   CustomHudStyleDefinition,
@@ -143,6 +147,91 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [isAnimatedRadialHud, isPlaying]);
 
+  // Smooth 60fps Fade & Slide Transition State for HUD Metric Widgets (on toggle or HUD style switch)
+  const ALL_WIDGET_KEYS: WidgetKey[] = [
+    'speed',
+    'power',
+    'hr',
+    'cadence',
+    'elevation',
+    'map',
+    'lap',
+    'ghost',
+    'segment',
+    'proStrip',
+    'location',
+    'leaderboard',
+    'sponsor',
+    'poweredBy',
+  ];
+  const widgetAnimStateRef = useRef<
+    Record<string, { current: number; target: number }>
+  >({});
+  const lastHudStyleSigRef = useRef<string>(
+    `${project.hud.styleId}:${project.hud.customStyleId ?? ''}`
+  );
+  const [widgetAnimTick, setWidgetAnimTick] = useState(0);
+
+  useEffect(() => {
+    const state = widgetAnimStateRef.current;
+    const styleSig = `${project.hud.styleId}:${project.hud.customStyleId ?? ''}`;
+    const styleChanged = lastHudStyleSigRef.current !== styleSig;
+    lastHudStyleSigRef.current = styleSig;
+
+    let needsAnim = false;
+    ALL_WIDGET_KEYS.forEach((key) => {
+      const target = project.hud.widgets[key]?.visible === false ? 0 : 1;
+      const existing = state[key];
+      if (!existing) {
+        state[key] = { current: target, target };
+      } else {
+        if (styleChanged && target === 1) {
+          existing.current = 0.02;
+          existing.target = 1;
+          needsAnim = true;
+        } else if (existing.target !== target) {
+          existing.target = target;
+          needsAnim = true;
+        } else if (Math.abs(existing.current - existing.target) > 0.005) {
+          needsAnim = true;
+        }
+      }
+    });
+
+    if (!needsAnim) return;
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    const durationMs = 290;
+
+    const tick = (now: number) => {
+      const dt = Math.min(48, Math.max(4, now - lastTs));
+      lastTs = now;
+      const step = dt / durationMs;
+      let stillRunning = false;
+
+      ALL_WIDGET_KEYS.forEach((key) => {
+        const entry = state[key];
+        if (!entry) return;
+        const diff = entry.target - entry.current;
+        if (Math.abs(diff) <= step) {
+          entry.current = entry.target;
+        } else {
+          entry.current += Math.sign(diff) * step;
+          stillRunning = true;
+        }
+      });
+
+      setWidgetAnimTick((t) => (t + 1) % 100000);
+      if (stillRunning) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [project.hud.widgets, project.hud.styleId, project.hud.customStyleId]);
+
   const toggleFullscreen = async () => {
     const el = stageContainerRef.current;
     if (!isFullscreen) {
@@ -215,19 +304,21 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       ? { w: 1080, h: 1350 }
       : { w: 1920, h: 1080 };
 
-  const introDuration = project.introSlate?.enabled
-    ? Math.max(2, project.introSlate.durationSec || 3)
-    : 0;
-  const mvrDuration = project.mvrCard?.enabled
-    ? Math.max(2, project.mvrCard.durationSec || 4)
-    : 0;
-  const outroDuration =
-    (project.outroCard ? project.outroCard.enabled : project.hud.showOutroCard)
-      ? Math.max(2, project.outroCard?.durationSec || 4)
-      : 0;
-  const fullTimelineWithOutro = introDuration + totalDurationSec + mvrDuration + outroDuration;
+  const { placements } = computeTimelinePlacements(project.clips);
+  const cardsLayout = computeSequenceCardsLayout(project, totalDurationSec);
+  const {
+    introDur: introDuration,
+    mvrDur: mvrDuration,
+    mvrStartSec,
+    mvrEndSec,
+    outroDur: outroDuration,
+    outroStartSec,
+    outroEndSec,
+    fullTimelineSec: fullTimelineWithOutro,
+  } = cardsLayout;
 
-  const rideTimelineSec = Math.max(0, Math.min(playheadSec - introDuration, totalDurationSec));
+  const rawRideTimelineSec = playheadSec - introDuration;
+  const rideTimelineSec = Math.max(0, Math.min(rawRideTimelineSec, totalDurationSec));
 
   const evaluated = evaluateTelemetryAtTimelineTime(
     rideTimelineSec,
@@ -247,11 +338,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     }
   );
 
-  // Trigger re-render when map tiles finish loading
+  // Trigger re-render when map tiles finish loading & pre-warm Intro/Outro overview map tiles
   useEffect(() => {
     setMapTileUpdateListener(() => setTileTick((t) => t + 1));
     return () => setMapTileUpdateListener(null);
   }, []);
+
+  useEffect(() => {
+    void preloadRideOverviewTiles(ride, project.hud.mapLayer, 780, 210);
+  }, [ride, project.hud.mapLayer]);
 
   // Main 4K Canvas Draw Loop
   useEffect(() => {
@@ -270,12 +365,13 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     ctx.imageSmoothingQuality = 'high';
 
     const inIntroSlate = introDuration > 0 && playheadSec < introDuration;
-    const inMvrCard =
-      mvrDuration > 0 &&
-      playheadSec > introDuration + totalDurationSec &&
-      playheadSec <= introDuration + totalDurationSec + mvrDuration;
     const inOutro =
-      outroDuration > 0 && playheadSec > introDuration + totalDurationSec + mvrDuration;
+      outroDuration > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec;
+    const inMvrCard =
+      !inOutro &&
+      mvrDuration > 0 &&
+      playheadSec >= mvrStartSec &&
+      playheadSec <= mvrEndSec;
 
     if (inIntroSlate && project.introSlate) {
       const introProg = Math.min(1, Math.max(0, playheadSec / introDuration));
@@ -288,7 +384,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       ctx,
       width: w,
       height: h,
-      timelineSec: rideTimelineSec,
+      timelineSec: rawRideTimelineSec,
       clips: project.clips,
       v1Visible: project.trackMeta.v1Visible,
       videoElements: videoElementsRef.current,
@@ -297,70 +393,88 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     });
 
     if (inMvrCard && project.mvrCard) {
-      const mvrProg = Math.min(1, (playheadSec - introDuration - totalDurationSec) / mvrDuration);
+      const mvrProg = Math.min(1, Math.max(0, (playheadSec - mvrStartSec) / mvrDuration));
       renderMostValuableRiderCard(ctx, w, h, ride, project.hud, project.mvrCard, mvrProg);
       hitBoxesRef.current = [];
     } else if (inOutro) {
-      const outroProg = Math.min(
-        1,
-        (playheadSec - introDuration - totalDurationSec - mvrDuration) / outroDuration
-      );
+      const outroProg = Math.min(1, Math.max(0, (playheadSec - outroStartSec) / outroDuration));
       renderOutroCard(ctx, w, h, ride, project.hud, outroProg, project.outroCard);
       hitBoxesRef.current = [];
     } else {
+      const hasActiveV1Clip =
+        rawRideTimelineSec >= 0 &&
+        placements.some(
+          (p) => rawRideTimelineSec >= p.timelineStartSec && rawRideTimelineSec < p.timelineEndSec
+        );
+
       renderOverlayVideos({
         ctx,
         width: w,
         height: h,
-        timelineSec: rideTimelineSec,
+        timelineSec: rawRideTimelineSec,
         overlayVideos: project.overlayVideoClips,
         videoElements: videoElementsRef.current,
         v1Visible: project.trackMeta.v1Visible,
         chromaKeyMode: chromaPreview,
       });
-      renderRearCamPip({
-        ctx,
-        width: w,
-        height: h,
-        timelineSec: rideTimelineSec,
-        rearCam: project.rearCam,
-        rearVideoEl: rearVideoRef.current,
-        chromaKeyMode: chromaPreview,
-        onAssetLoad: () => setTileTick((t) => t + 1),
-      });
-      const stageSelection =
-        selection &&
-        (selection.kind === 'widget' ||
-          selection.kind === 'text' ||
-          selection.kind === 'tracker')
-          ? selection
-          : null;
-      hitBoxesRef.current = renderHudLayer({
-        ctx,
-        width: w,
-        height: h,
-        aspectRatio: project.aspectRatio,
-        timelineSec: rideTimelineSec,
-        animTimeSec: isPlaying ? rideTimelineSec : rideTimelineSec + idleAnimSec,
-        ride,
-        evaluated,
-        hud: project.hud,
-        customStyle: activeCustomStyle,
-        riderTrackers: project.riderTrackers,
-        textOverlays: project.textOverlays,
-        locationWaypoints: project.locationWaypoints,
-        groupRiders: project.groupRiders,
-        sponsorPopups: project.sponsorPopups,
-        v2Visible: project.trackMeta.v2Visible,
-        v3Visible: project.trackMeta.v3Visible,
-        selectedItem: stageSelection,
-        isExporting: false,
-      });
+
+      if (hasActiveV1Clip) {
+        renderRearCamPip({
+          ctx,
+          width: w,
+          height: h,
+          timelineSec: rideTimelineSec,
+          rearCam: project.rearCam,
+          rearVideoEl: rearVideoRef.current,
+          chromaKeyMode: chromaPreview,
+          onAssetLoad: () => setTileTick((t) => t + 1),
+        });
+        const stageSelection =
+          selection &&
+          (selection.kind === 'widget' ||
+            selection.kind === 'text' ||
+            selection.kind === 'tracker')
+            ? selection
+            : null;
+        const widgetTransitions: Partial<Record<WidgetKey, number>> = {};
+        ALL_WIDGET_KEYS.forEach((k) => {
+          const entry = widgetAnimStateRef.current[k];
+          if (entry) {
+            widgetTransitions[k] = entry.current;
+          }
+        });
+        hitBoxesRef.current = renderHudLayer({
+          ctx,
+          width: w,
+          height: h,
+          aspectRatio: project.aspectRatio,
+          timelineSec: rideTimelineSec,
+          animTimeSec: isPlaying ? rideTimelineSec : rideTimelineSec + idleAnimSec,
+          ride,
+          evaluated,
+          hud: project.hud,
+          customStyle: activeCustomStyle,
+          riderTrackers: project.riderTrackers,
+          textOverlays: project.textOverlays,
+          locationWaypoints: project.locationWaypoints,
+          groupRiders: project.groupRiders,
+          sponsorPopups: project.sponsorPopups,
+          v2Visible: project.trackMeta.v2Visible,
+          v3Visible: project.trackMeta.v3Visible,
+          selectedItem: stageSelection,
+          isExporting: false,
+          totalDurationSec,
+          widgetTransitions,
+        });
+      } else {
+        hitBoxesRef.current = [];
+      }
+
       renderGraphicOverlays({
         ctx,
         width: w,
         height: h,
-        timelineSec: rideTimelineSec,
+        timelineSec: rawRideTimelineSec,
         graphics: project.graphicOverlays,
         v3Visible: project.trackMeta.v3Visible,
         onAssetLoad: () => setTileTick((t) => t + 1),
@@ -375,10 +489,17 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     totalDurationSec,
     introDuration,
     mvrDuration,
+    mvrStartSec,
+    mvrEndSec,
     outroDuration,
+    outroStartSec,
+    outroEndSec,
+    rawRideTimelineSec,
     rideTimelineSec,
+    placements,
     isPlaying,
     idleAnimSec,
+    widgetAnimTick,
     selection,
     chromaPreview,
     tileTick,
@@ -405,12 +526,13 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const inMvrCard =
-      mvrDuration > 0 &&
-      playheadSec > introDuration + totalDurationSec &&
-      playheadSec <= introDuration + totalDurationSec + mvrDuration;
     const inOutro =
-      outroDuration > 0 && playheadSec > introDuration + totalDurationSec + mvrDuration;
+      outroDuration > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec;
+    const inMvrCard =
+      !inOutro &&
+      mvrDuration > 0 &&
+      playheadSec >= mvrStartSec &&
+      playheadSec <= mvrEndSec;
 
     if (inMvrCard) {
       onSelect({ kind: 'mvr' });

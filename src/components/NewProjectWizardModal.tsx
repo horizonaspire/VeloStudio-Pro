@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clapperboard,
+  Crown,
   Film,
   Flag,
   Layers,
@@ -31,10 +32,13 @@ import {
   cleanRideTitleFromFilename,
   detectCalloutCandidates,
   detectClimbsAndSprints,
+  extractRiderNameFromFitFilename,
+  findBestRosterMatchIndex,
   formatRideClock,
   generateIntroFromFit,
   generateMvrFromFit,
   generateOutroFromFit,
+  normalizeRiderMatchKey,
   type DetectedCalloutCandidate,
   type DetectedRideSegment,
   type HudKeepOptions,
@@ -78,6 +82,29 @@ interface NewProjectWizardModalProps {
 }
 
 type WizardStep = 1 | 2 | 3 | 4;
+
+interface PelotonRosterSlot {
+  id: string;
+  name: string;
+  color: string;
+  fitFileName?: string | null;
+}
+
+const MAX_PELOTON_RIDERS = 12;
+const ROSTER_PALETTE = [
+  '#E5731B',
+  '#38BDF8',
+  '#22C55E',
+  '#A855F7',
+  '#F43F5E',
+  '#FACC15',
+  '#14B8A6',
+  '#FB923C',
+  '#60A5FA',
+  '#4ADE80',
+  '#C084FC',
+  '#F87171',
+];
 
 const CURATED_HUD_STYLES: {
   id: number;
@@ -275,6 +302,15 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const [parsingGroupRiders, setParsingGroupRiders] = useState(false);
   const [extraFitError, setExtraFitError] = useState<string | null>(null);
 
+  // Peloton Roster (up to 12 riders; index 0 = Lead Rider whose FIT/GPX is e.g. Balo.FITT or Balo.gpx)
+  const [pelotonRoster, setPelotonRoster] = useState<PelotonRosterSlot[]>([]);
+  const [newRiderName, setNewRiderName] = useState('');
+  const [batchMatchingFits, setBatchMatchingFits] = useState(false);
+  const [rosterFitStatus, setRosterFitStatus] = useState<string | null>(null);
+  const [singleRiderUploadId, setSingleRiderUploadId] = useState<string | null>(null);
+  const [rosterDropActive, setRosterDropActive] = useState(false);
+  const [dropTargetRiderId, setDropTargetRiderId] = useState<string | null>(null);
+
   // Step 2: Quick Mix state
   const [mixPreset, setMixPreset] = useState<QuickMixPreset>('chronological');
   const [transitionPack, setTransitionPack] = useState<TransitionPackId>('bike-dynamic');
@@ -304,15 +340,16 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   // Step 4: Intro, MVR & Outro (editable, FIT-generated)
   const [introSlate, setIntroSlate] = useState<IntroSlateConfig>({
     enabled: true,
-    durationSec: 3,
+    durationSec: 7,
     rideTitle: 'CLUB ROAD RIDE',
     dateLabel: 'VELONG COMMUNITY · RIDE SESSION',
     routeLabel: '0.0 KM · +0 M',
     weatherLabel: '',
     roster: ['VELONG PELOTON'],
     showFtSponsor: true,
+    style: 'velong-hype',
+    soundMode: 'freewheel-drop',
   });
-  const [rosterInput, setRosterInput] = useState('VELONG PELOTON');
 
   const [mvrCard, setMvrCard] = useState<MostValuableRiderConfig>({
     enabled: true,
@@ -360,13 +397,112 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const rearCamInputRef = useRef<HTMLInputElement>(null);
   const ghostFitInputRef = useRef<HTMLInputElement>(null);
   const groupFitInputRef = useRef<HTMLInputElement>(null);
+  const batchRosterFitInputRef = useRef<HTMLInputElement>(null);
+  const singleRiderFitInputRef = useRef<HTMLInputElement>(null);
 
-  // Reset step to 1 when re-opening fresh
+  // Reset error banner when re-opening
   useEffect(() => {
     if (open) {
       setFitError(null);
+      setExtraFitError(null);
     }
   }, [open]);
+
+  // Keep introSlate.roster continuously synced with pelotonRoster (up to 12 riders)
+  useEffect(() => {
+    const names = pelotonRoster.map((r) => r.name.trim()).filter(Boolean).slice(0, MAX_PELOTON_RIDERS);
+    setIntroSlate((prev) => ({
+      ...prev,
+      roster: names.length > 0 ? names : ['VELONG PELOTON'],
+    }));
+  }, [pelotonRoster]);
+
+  const addRidersToRoster = (rawText: string) => {
+    const incoming = rawText
+      .split(/[,\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (incoming.length === 0) return;
+
+    setPelotonRoster((prev) => {
+      const next = [...prev];
+      const existingKeys = new Set(next.map((r) => normalizeRiderMatchKey(r.name)));
+      for (const name of incoming) {
+        if (next.length >= MAX_PELOTON_RIDERS) break;
+        const key = normalizeRiderMatchKey(name);
+        if (!key || existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        next.push({
+          id: `rost-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          name: name.slice(0, 26),
+          color: ROSTER_PALETTE[next.length % ROSTER_PALETTE.length],
+          fitFileName: null,
+        });
+      }
+      if (prev.length === 0 && next[0]) {
+        setMvrCard((m) =>
+          !m.riderName || m.riderName === 'VELONG RIDER'
+            ? { ...m, riderName: next[0].name.toUpperCase() }
+            : m
+        );
+      }
+      return next;
+    });
+    setNewRiderName('');
+  };
+
+  const promoteRiderToLead = (id: string) => {
+    setPelotonRoster((prev) => {
+      const idx = prev.findIndex((r) => r.id === id);
+      if (idx <= 0) return prev;
+      const copy = [...prev];
+      const [chosen] = copy.splice(idx, 1);
+      copy.unshift(chosen);
+      setMvrCard((m) => ({ ...m, riderName: chosen.name.toUpperCase() }));
+      return copy;
+    });
+  };
+
+  const moveRosterRider = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    setPelotonRoster((prev) => {
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  };
+
+  const renameRosterRider = (id: string, nextName: string) => {
+    setPelotonRoster((prev) => {
+      const target = prev.find((r) => r.id === id);
+      const oldKey = target ? normalizeRiderMatchKey(target.name) : '';
+      if (oldKey) {
+        setExtraGroupRiders((gPrev) =>
+          gPrev.map((gr) =>
+            normalizeRiderMatchKey(gr.name) === oldKey
+              ? { ...gr, name: nextName }
+              : gr
+          )
+        );
+      }
+      return prev.map((r) => (r.id === id ? { ...r, name: nextName } : r));
+    });
+  };
+
+  const removeRosterRider = (id: string) => {
+    setPelotonRoster((prev) => {
+      const target = prev.find((r) => r.id === id);
+      if (target) {
+        const key = normalizeRiderMatchKey(target.name);
+        setExtraGroupRiders((gPrev) =>
+          gPrev.filter((gr) => normalizeRiderMatchKey(gr.name) !== key)
+        );
+      }
+      return prev.filter((r) => r.id !== id);
+    });
+  };
 
   const populateFromRide = (
     parsed: RideTelemetry,
@@ -374,21 +510,39 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
     targetUnits: UnitSystem,
     weightKg: number,
     existingPhoto: string | null,
-    existingRiderName: string
+    existingRiderName: string,
+    rosterNames?: string[]
   ) => {
     const cleanTitle = titleCandidate.trim() || cleanRideTitleFromFilename(parsed.name);
     setProjectName(cleanTitle);
     setSegments(detectClimbsAndSprints(parsed));
     setCallouts(detectCalloutCandidates(parsed, targetUnits));
 
-    const nextIntro = generateIntroFromFit(parsed, cleanTitle, targetUnits);
-    setIntroSlate(nextIntro);
-    setRosterInput(nextIntro.roster.join(', '));
+    const effectiveRoster =
+      rosterNames && rosterNames.length > 0
+        ? rosterNames
+        : pelotonRoster.map((r) => r.name.trim()).filter(Boolean);
+
+    const nextIntro = generateIntroFromFit(
+      parsed,
+      cleanTitle,
+      targetUnits,
+      'VELONG COMMUNITY',
+      effectiveRoster.length > 0 ? effectiveRoster : undefined
+    );
+    setIntroSlate((prev) => ({
+      ...nextIntro,
+      enabled: prev.enabled,
+      durationSec: prev.durationSec || 7,
+      style: prev.style ?? 'velong-hype',
+      soundMode: prev.soundMode ?? 'freewheel-drop',
+      showFtSponsor: prev.showFtSponsor,
+    }));
 
     setMvrCard(
       generateMvrFromFit(
         parsed,
-        existingRiderName || 'VELONG RIDER',
+        existingRiderName || effectiveRoster[0] || 'VELONG RIDER',
         weightKg,
         targetUnits,
         existingPhoto
@@ -397,30 +551,68 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
     setOutroCard(generateOutroFromFit(parsed, cleanTitle, targetUnits));
   };
 
-  const handleLoadFitFile = async (file: File) => {
+  const handleLoadFitFile = async (file: File, explicitLeadName?: string) => {
     setParsingFit(true);
     setFitError(null);
     try {
       const parsed = await parseTelemetryFile(file);
       setRide(parsed);
       setFitFileName(file.name);
-      const title = projectName.trim() || cleanRideTitleFromFilename(file.name);
+
+      // Match or insert Lead Rider in the 12-rider Peloton Roster from filename (e.g. "Balo.FITT" or "Balo.gpx" -> "Balo")
+      const extractedName = (explicitLeadName || extractRiderNameFromFitFilename(file.name)).trim();
+      const nextRoster = [...pelotonRoster];
+      const matchIdx = explicitLeadName
+        ? nextRoster.findIndex(
+            (r) => normalizeRiderMatchKey(r.name) === normalizeRiderMatchKey(explicitLeadName)
+          )
+        : findBestRosterMatchIndex(
+            file.name,
+            nextRoster.map((r) => r.name)
+          );
+      if (matchIdx >= 0) {
+        const [matched] = nextRoster.splice(matchIdx, 1);
+        nextRoster.unshift({ ...matched, fitFileName: file.name });
+      } else if (explicitLeadName && nextRoster.length > 0) {
+        nextRoster[0] = { ...nextRoster[0], fitFileName: file.name };
+      } else {
+        const leadSlot: PelotonRosterSlot = {
+          id: `rost-lead-${Date.now().toString(36)}`,
+          name: extractedName || 'Lead Rider',
+          color: ROSTER_PALETTE[0],
+          fitFileName: file.name,
+        };
+        nextRoster.unshift(leadSlot);
+        if (nextRoster.length > MAX_PELOTON_RIDERS) nextRoster.length = MAX_PELOTON_RIDERS;
+      }
+      setPelotonRoster(nextRoster);
+      const updatedNames = nextRoster.map((r) => r.name);
+
+      const resolvedLeadName =
+        updatedNames[0] || extractedName || 'VELONG RIDER';
+      const title =
+        projectName.trim() || `${resolvedLeadName} · Velong Ride`;
+
       populateFromRide(
         parsed,
         title,
         units,
         hudKeep.riderWeightKg,
         mvrCard.photoDataUrl,
-        mvrCard.riderName
+        mvrCard.riderName && mvrCard.riderName !== 'VELONG RIDER'
+          ? mvrCard.riderName
+          : resolvedLeadName,
+        updatedNames
       );
       setClips((prev) =>
         prev.length > 0 ? applyQuickMixPreset(prev, parsed, mixPreset, transitionPack) : prev
       );
+      setRosterFitStatus(`Lead rider "${resolvedLeadName}" linked to ${file.name}`);
     } catch (err) {
       setFitError(
         err instanceof Error
           ? err.message
-          : 'Could not read that telemetry file. Use Garmin/Wahoo .FIT, .GPX, or .TCX.'
+          : 'Could not read that telemetry file. Use Garmin/Wahoo .FIT, .FITT, .GPX, or .TCX.'
       );
     } finally {
       setParsingFit(false);
@@ -522,44 +714,291 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
     }
   };
 
+  const buildGroupRiderEntry = (
+    riderName: string,
+    parsed: RideTelemetry,
+    colorHex: string,
+    baseRide: RideTelemetry | null,
+    idx: number
+  ): GroupRiderEntry => {
+    const cleanName = riderName.trim().slice(0, 26) || `Teammate ${idx + 1}`;
+    const tag =
+      cleanName
+        .split(/\s+/)
+        .map((w) => w[0]?.toUpperCase())
+        .join('')
+        .slice(0, 3) || 'FIT';
+    const baseW = Math.max(120, baseRide?.summary.avgPowerW || 235);
+    const mateW = Math.max(100, parsed.summary.avgPowerW || 220);
+    return {
+      id: `gr-wiz-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      name: cleanName,
+      tag,
+      color: colorHex,
+      weightKg: 70,
+      powerOffsetPct: Number((((mateW - baseW) / baseW) * 100).toFixed(1)),
+      speedOffsetKph: Number(
+        ((parsed.summary.avgSpeedKph || 32) - (baseRide?.summary.avgSpeedKph || 32)).toFixed(1)
+      ),
+      telemetry: parsed,
+    };
+  };
+
   const handleAddGroupFitFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
     setParsingGroupRiders(true);
     setExtraFitError(null);
-    const palette = ['#38BDF8', '#22C55E', '#A855F7', '#F43F5E', '#FACC15', '#14B8A6'];
     try {
       const parsedEntries: GroupRiderEntry[] = [];
+      const rosterAdditions: { name: string; fileName: string; color: string }[] = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const parsed = await parseTelemetryFile(file);
-        const cleanName = cleanRideTitleFromFilename(file.name).slice(0, 22);
-        const tag =
-          cleanName
-            .split(/\s+/)
-            .map((w) => w[0]?.toUpperCase())
-            .join('')
-            .slice(0, 3) || 'FIT';
-        const baseW = Math.max(120, ride?.summary.avgPowerW || 235);
-        const mateW = Math.max(100, parsed.summary.avgPowerW || 220);
+        const fileRiderName = extractRiderNameFromFitFilename(file.name);
+        const matchedIdx = findBestRosterMatchIndex(
+          file.name,
+          pelotonRoster.map((slot) => slot.name)
+        );
+        const matchedSlot = matchedIdx >= 0 ? pelotonRoster[matchedIdx] : undefined;
         const idx = extraGroupRiders.length + parsedEntries.length;
-        parsedEntries.push({
-          id: `gr-wiz-${Date.now().toString(36)}-${idx}`,
-          name: cleanName || `Teammate ${idx + 1}`,
-          tag,
-          color: palette[idx % palette.length],
-          weightKg: 70,
-          powerOffsetPct: Number((((mateW - baseW) / baseW) * 100).toFixed(1)),
-          speedOffsetKph: Number(
-            ((parsed.summary.avgSpeedKph || 32) - (ride?.summary.avgSpeedKph || 32)).toFixed(1)
-          ),
-          telemetry: parsed,
-        });
+        const color =
+          matchedSlot?.color ?? ROSTER_PALETTE[(idx + 1) % ROSTER_PALETTE.length];
+        const finalName = matchedSlot?.name || fileRiderName;
+        parsedEntries.push(buildGroupRiderEntry(finalName, parsed, color, ride, idx));
+        rosterAdditions.push({ name: finalName, fileName: file.name, color });
       }
-      setExtraGroupRiders((prev) => [...prev, ...parsedEntries]);
+      setExtraGroupRiders((prev) => {
+        const next = [...prev];
+        for (const entry of parsedEntries) {
+          const eKey = normalizeRiderMatchKey(entry.name);
+          const existingIdx = next.findIndex((x) => normalizeRiderMatchKey(x.name) === eKey);
+          if (existingIdx >= 0) next[existingIdx] = entry;
+          else next.push(entry);
+        }
+        return next;
+      });
+      setPelotonRoster((prev) => {
+        const next = [...prev];
+        for (const item of rosterAdditions) {
+          const key = normalizeRiderMatchKey(item.name);
+          const existingIdx = next.findIndex((r) => normalizeRiderMatchKey(r.name) === key);
+          if (existingIdx >= 0) {
+            next[existingIdx] = { ...next[existingIdx], fitFileName: item.fileName };
+          } else if (next.length < MAX_PELOTON_RIDERS) {
+            next.push({
+              id: `rost-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              name: item.name,
+              color: item.color,
+              fitFileName: item.fileName,
+            });
+          }
+        }
+        return next;
+      });
     } catch (err) {
       setExtraFitError(
-        err instanceof Error ? err.message : 'Could not parse one of the teammate .FIT/.GPX files.'
+        err instanceof Error
+          ? err.message
+          : 'Could not parse one of the teammate .FIT / .FITT / .GPX files.'
+      );
+    } finally {
+      setParsingGroupRiders(false);
+    }
+  };
+
+  /**
+   * Smart Batch Upload: matches uploaded .FIT / .FITT / .GPX / .TCX files (e.g. Balo.FITT, Balo.gpx, Tunde_Ride.gpx)
+   * directly to Peloton Roster names! If Rider #1 (Lead Rider) matches a file, it automatically
+   * loads as the Primary Lead Ride Telemetry; all other files link as synced teammates.
+   */
+  const handleBatchMatchRosterFits = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter((f) => /\.(fitt|fit|gpx|tcx)$/i.test(f.name));
+    if (files.length === 0) {
+      setExtraFitError('Drop or select .FIT, .FITT, .GPX, or .TCX telemetry files.');
+      return;
+    }
+    setBatchMatchingFits(true);
+    setExtraFitError(null);
+    setFitError(null);
+    setRosterFitStatus(null);
+    try {
+      const rosterNamesSnapshot = pelotonRoster.map((r) => r.name);
+      let leadFile: File | null = null;
+      const teammateFiles: File[] = [];
+
+      for (const f of files) {
+        const matchedIdx = findBestRosterMatchIndex(f.name, rosterNamesSnapshot);
+        if (!leadFile && matchedIdx === 0) {
+          leadFile = f;
+        } else {
+          teammateFiles.push(f);
+        }
+      }
+
+      // If no Lead ride is loaded yet and no filename matched Rider #1, use the first file as Lead
+      if (!leadFile && !ride && teammateFiles.length > 0) {
+        leadFile = teammateFiles.shift() || null;
+      }
+
+      let matchedLeadName: string | null = null;
+      let activeLeadRide = ride;
+
+      const workingRoster = [...pelotonRoster];
+
+      if (leadFile) {
+        const parsedLead = await parseTelemetryFile(leadFile);
+        activeLeadRide = parsedLead;
+        setRide(parsedLead);
+        setFitFileName(leadFile.name);
+        const leadMatchIdx = findBestRosterMatchIndex(
+          leadFile.name,
+          workingRoster.map((r) => r.name)
+        );
+        const leadName =
+          (leadMatchIdx >= 0 ? workingRoster[leadMatchIdx].name : null) ||
+          extractRiderNameFromFitFilename(leadFile.name);
+        matchedLeadName = leadName;
+
+        if (leadMatchIdx >= 0) {
+          const [item] = workingRoster.splice(leadMatchIdx, 1);
+          workingRoster.unshift({ ...item, fitFileName: leadFile.name });
+        } else {
+          workingRoster.unshift({
+            id: `rost-lead-${Date.now().toString(36)}`,
+            name: leadName,
+            color: ROSTER_PALETTE[0],
+            fitFileName: leadFile.name,
+          });
+          if (workingRoster.length > MAX_PELOTON_RIDERS) workingRoster.length = MAX_PELOTON_RIDERS;
+        }
+        setPelotonRoster([...workingRoster]);
+
+        const nextNames = workingRoster.map((r) => r.name);
+        const title = projectName.trim() || `${leadName} · Velong Ride`;
+        populateFromRide(
+          parsedLead,
+          title,
+          units,
+          hudKeep.riderWeightKg,
+          mvrCard.photoDataUrl,
+          mvrCard.riderName && mvrCard.riderName !== 'VELONG RIDER'
+            ? mvrCard.riderName
+            : leadName,
+          nextNames
+        );
+        setClips((prev) =>
+          prev.length > 0 ? applyQuickMixPreset(prev, parsedLead, mixPreset, transitionPack) : prev
+        );
+      }
+
+      let teammateLinkedCount = 0;
+      if (teammateFiles.length > 0) {
+        const parsedTeammates: GroupRiderEntry[] = [];
+        const fileLinks: { name: string; fileName: string; color: string }[] = [];
+
+        for (let i = 0; i < teammateFiles.length; i++) {
+          const f = teammateFiles[i];
+          const parsed = await parseTelemetryFile(f);
+          const extracted = extractRiderNameFromFitFilename(f.name);
+          const matchedIdx = findBestRosterMatchIndex(
+            f.name,
+            workingRoster.map((slot) => slot.name)
+          );
+          const existingSlot = matchedIdx >= 0 ? workingRoster[matchedIdx] : undefined;
+          const finalName = existingSlot?.name || extracted;
+          const color =
+            existingSlot?.color ??
+            ROSTER_PALETTE[(extraGroupRiders.length + i + 1) % ROSTER_PALETTE.length];
+          parsedTeammates.push(
+            buildGroupRiderEntry(finalName, parsed, color, activeLeadRide, extraGroupRiders.length + i)
+          );
+          fileLinks.push({ name: finalName, fileName: f.name, color });
+          teammateLinkedCount++;
+        }
+
+        setExtraGroupRiders((prev) => {
+          const next = [...prev];
+          for (const entry of parsedTeammates) {
+            const eKey = normalizeRiderMatchKey(entry.name);
+            const idx = next.findIndex((x) => normalizeRiderMatchKey(x.name) === eKey);
+            if (idx >= 0) next[idx] = entry;
+            else next.push(entry);
+          }
+          return next;
+        });
+
+        setPelotonRoster((prev) => {
+          const next = [...prev];
+          for (const link of fileLinks) {
+            const key = normalizeRiderMatchKey(link.name);
+            const idx = next.findIndex((r) => normalizeRiderMatchKey(r.name) === key);
+            if (idx >= 0) {
+              next[idx] = { ...next[idx], fitFileName: link.fileName };
+            } else if (next.length < MAX_PELOTON_RIDERS) {
+              next.push({
+                id: `rost-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+                name: link.name,
+                color: link.color,
+                fitFileName: link.fileName,
+              });
+            }
+          }
+          return next;
+        });
+      }
+
+      const parts: string[] = [];
+      if (matchedLeadName && leadFile) parts.push(`Lead "${matchedLeadName}" ← ${leadFile.name}`);
+      if (teammateLinkedCount > 0) {
+        parts.push(
+          `${teammateLinkedCount} teammate file${teammateLinkedCount === 1 ? '' : 's'} linked`
+        );
+      }
+      if (parts.length > 0) {
+        setRosterFitStatus(parts.join(' · '));
+      }
+    } catch (err) {
+      setExtraFitError(
+        err instanceof Error
+          ? err.message
+          : 'Could not parse one of the uploaded .FIT / .FITT / .GPX files.'
+      );
+    } finally {
+      setBatchMatchingFits(false);
+    }
+  };
+
+  const handleUploadFitForSingleRider = async (riderId: string, file: File) => {
+    const idx = pelotonRoster.findIndex((r) => r.id === riderId);
+    if (idx < 0) return;
+    const slot = pelotonRoster[idx];
+    if (idx === 0) {
+      await handleLoadFitFile(file, slot.name);
+      return;
+    }
+    setParsingGroupRiders(true);
+    setExtraFitError(null);
+    try {
+      const parsed = await parseTelemetryFile(file);
+      const entry = buildGroupRiderEntry(slot.name, parsed, slot.color, ride, idx);
+      setExtraGroupRiders((prev) => {
+        const key = normalizeRiderMatchKey(slot.name);
+        const existingIdx = prev.findIndex((x) => normalizeRiderMatchKey(x.name) === key);
+        if (existingIdx >= 0) {
+          const copy = [...prev];
+          copy[existingIdx] = entry;
+          return copy;
+        }
+        return [...prev, entry];
+      });
+      setPelotonRoster((prev) =>
+        prev.map((r) => (r.id === riderId ? { ...r, fitFileName: file.name } : r))
+      );
+      setRosterFitStatus(`Linked ${file.name} to ${slot.name}`);
+    } catch (err) {
+      setExtraFitError(
+        err instanceof Error ? err.message : `Could not parse ${file.name}.`
       );
     } finally {
       setParsingGroupRiders(false);
@@ -613,9 +1052,21 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const handleRegenerateCardsFromFit = () => {
     if (!ride) return;
     const title = projectName.trim() || cleanRideTitleFromFilename(ride.name);
-    const nextIntro = generateIntroFromFit(ride, title, units);
-    setIntroSlate((prev) => ({ ...nextIntro, enabled: prev.enabled, durationSec: prev.durationSec }));
-    setRosterInput(nextIntro.roster.join(', '));
+    const rosterNames = pelotonRoster.map((r) => r.name.trim()).filter(Boolean);
+    const nextIntro = generateIntroFromFit(
+      ride,
+      title,
+      units,
+      'VELONG COMMUNITY',
+      rosterNames.length > 0 ? rosterNames : undefined
+    );
+    setIntroSlate((prev) => ({
+      ...nextIntro,
+      enabled: prev.enabled,
+      durationSec: prev.durationSec || 7,
+      style: prev.style ?? 'velong-hype',
+      soundMode: prev.soundMode ?? 'freewheel-drop',
+    }));
     setMvrCard((prev) => ({
       ...generateMvrFromFit(
         ride,
@@ -684,12 +1135,17 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const handleBuildProject = () => {
     if (!ride || includedClips.length === 0) return;
 
+    const finalRosterNames = pelotonRoster
+      .map((r) => r.name.trim())
+      .filter(Boolean)
+      .slice(0, MAX_PELOTON_RIDERS);
+
     const finalIntro: IntroSlateConfig = {
       ...introSlate,
-      roster: rosterInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+      durationSec: Math.max(3, introSlate.durationSec || 7),
+      style: introSlate.style ?? 'velong-hype',
+      soundMode: introSlate.soundMode ?? 'freewheel-drop',
+      roster: finalRosterNames.length > 0 ? finalRosterNames : introSlate.roster,
     };
 
     const assembled = assembleNewRideProject({
@@ -739,7 +1195,7 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
         <input
           ref={fitInputRef}
           type="file"
-          accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+          accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -807,7 +1263,7 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
         <input
           ref={ghostFitInputRef}
           type="file"
-          accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+          accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -818,13 +1274,40 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
         <input
           ref={groupFitInputRef}
           type="file"
-          accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+          accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
           multiple
           className="hidden"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               void handleAddGroupFitFiles(e.target.files);
             }
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={batchRosterFitInputRef}
+          type="file"
+          accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleBatchMatchRosterFits(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={singleRiderFitInputRef}
+          type="file"
+          accept=".fit,.fitt,.gpx,.tcx,.FIT,.FITT,.GPX,.TCX"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f && singleRiderUploadId) {
+              void handleUploadFitForSingleRider(singleRiderUploadId, f);
+            }
+            setSingleRiderUploadId(null);
             e.target.value = '';
           }}
         />
@@ -902,7 +1385,7 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-2 text-xs font-semibold text-white">
                         <Activity className="h-4 w-4 text-[#E5731B]" />
-                        Ride Telemetry (.FIT / .GPX / .TCX)
+                        Lead Rider Telemetry (.FIT / .FITT / .GPX)
                       </span>
                       {ride && (
                         <span className="font-mono text-[11px] tabular-nums text-emerald-400">
@@ -920,6 +1403,11 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                       <div className="mt-3 space-y-2">
                         <div className="truncate text-xs font-medium text-slate-200">
                           {fitFileName || ride.name}
+                          {pelotonRoster[0]?.name && (
+                            <span className="ml-1.5 rounded bg-[#E5731B]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#FDBA74]">
+                              LEAD: {pelotonRoster[0].name.toUpperCase()}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-[11px] leading-relaxed tabular-nums text-slate-300">
                           {isImp
@@ -943,12 +1431,12 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                           · {Math.round(ride.summary.avgPowerW)}W avg · {Math.round(ride.summary.maxPowerW)}W peak
                         </div>
                         <div className="text-[11px] text-emerald-300/90">
-                          Preloaded {segments.length} climbs/sprints, {callouts.length} peak callouts, Intro, MVR &amp; Outro.
+                          Preloaded {segments.length} climbs/sprints, {callouts.length} peak callouts, 7s Hit Intro, MVR &amp; Outro.
                         </div>
                       </div>
                     ) : (
                       <p className="mt-2.5 text-xs leading-relaxed text-slate-400">
-                        Drop or choose your Garmin, Wahoo, Hammerhead, or Strava file. All ride stats, climbs, sprints, laps, and cards preload automatically.
+                        Drop your lead rider&apos;s <span className="font-mono text-slate-200">Name.FITT</span> / <span className="font-mono text-slate-200">.FIT</span> (e.g. <span className="font-mono text-[#FDBA74]">Balo.FITT</span>) — it auto-links to the Peloton Roster below.
                       </p>
                     )}
 
@@ -967,7 +1455,7 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                       }`}
                     >
                       <Upload className="h-3.5 w-3.5" />
-                      {ride ? 'Replace .FIT / .GPX File' : 'Select .FIT / .GPX / .TCX File'}
+                      {ride ? 'Replace Lead .FIT / .FITT File' : 'Select Lead .FIT / .FITT / .GPX'}
                     </button>
                   </div>
                 </div>
@@ -1140,6 +1628,228 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* PELOTON ROSTER MENU (UP TO 12 RIDERS + AUTO-MATCH TO Name.FITT / .FIT / .GPX FILES) */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setRosterDropActive(true);
+                }}
+                onDragLeave={() => setRosterDropActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setRosterDropActive(false);
+                  if (e.dataTransfer.files?.length) {
+                    void handleBatchMatchRosterFits(e.dataTransfer.files);
+                  }
+                }}
+                className={`space-y-3 rounded-lg border p-4 transition-colors ${
+                  rosterDropActive
+                    ? 'border-[#E5731B] bg-[#E5731B]/10 ring-1 ring-[#E5731B]/60'
+                    : 'border-[#E5731B]/35 bg-[#181B20]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <Users className="h-4 w-4 text-[#E5731B]" />
+                      Peloton Roster (Up to 12 Riders) &amp; .FIT / .FITT / .GPX Auto-Matcher
+                      <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-slate-200">
+                        {pelotonRoster.length} / {MAX_PELOTON_RIDERS}
+                      </span>
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Add everyone riding today so they appear in the 7s Velong Hit Intro roster. Rider #1 is the <strong className="text-[#FDBA74]">Lead Rider</strong> — upload or drop <span className="font-mono text-slate-200">.FITT</span> / <span className="font-mono text-slate-200">.FIT</span> / <span className="font-mono text-slate-200">.GPX</span> files (e.g. <span className="font-mono text-[#FDBA74]">Balo.FITT</span> or <span className="font-mono text-[#FDBA74]">Balo.gpx</span>) to auto-match by rider name.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => batchRosterFitInputRef.current?.click()}
+                    disabled={batchMatchingFits}
+                    className="flex items-center gap-1.5 rounded-md border border-[#E5731B]/60 bg-[#E5731B]/15 px-3 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors whitespace-nowrap disabled:opacity-50"
+                  >
+                    {batchMatchingFits ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
+                    Batch Match .FIT / .FITT / .GPX
+                  </button>
+                </div>
+
+                {/* Add Rider Input Bar */}
+                <div className="flex gap-2">
+                  <input
+                    value={newRiderName}
+                    onChange={(e) => setNewRiderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addRidersToRoster(newRiderName);
+                      }
+                    }}
+                    disabled={pelotonRoster.length >= MAX_PELOTON_RIDERS}
+                    placeholder={
+                      pelotonRoster.length >= MAX_PELOTON_RIDERS
+                        ? 'Maximum 12 riders reached'
+                        : 'Type rider name(s) — e.g. Balo, Tunde, Chidi, Sola (press Enter)'
+                    }
+                    className="flex-1 rounded-md border border-white/10 bg-[#111317] px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-[#E5731B] focus:outline-none disabled:opacity-50"
+                  />
+                  <button
+                    onClick={() => addRidersToRoster(newRiderName)}
+                    disabled={!newRiderName.trim() || pelotonRoster.length >= MAX_PELOTON_RIDERS}
+                    className="flex items-center gap-1 rounded-md bg-[#E5731B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#cc6314] disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Rider
+                  </button>
+                </div>
+
+                {rosterFitStatus && (
+                  <div className="flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-300">
+                    <Check className="h-3.5 w-3.5 shrink-0" />
+                    <span>{rosterFitStatus}</span>
+                  </div>
+                )}
+
+                {/* Numbered 1-to-12 Peloton Roster Grid */}
+                {pelotonRoster.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {pelotonRoster.map((slot, idx) => {
+                      const isLead = idx === 0;
+                      const cleanStem = slot.name.trim().replace(/\s+/g, '_') || `Rider${idx + 1}`;
+                      const expectedHint = `${cleanStem}.FITT / .GPX`;
+                      const matchedGroup = !isLead
+                        ? extraGroupRiders.find(
+                            (g) => normalizeRiderMatchKey(g.name) === normalizeRiderMatchKey(slot.name)
+                          )
+                        : null;
+                      const linkedFile =
+                        slot.fitFileName || (isLead && ride ? fitFileName : null);
+                      const isDropHover = dropTargetRiderId === slot.id;
+
+                      return (
+                        <div
+                          key={slot.id}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDropTargetRiderId(slot.id);
+                          }}
+                          onDragLeave={(e) => {
+                            e.stopPropagation();
+                            if (dropTargetRiderId === slot.id) setDropTargetRiderId(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDropTargetRiderId(null);
+                            setRosterDropActive(false);
+                            const droppedFile = e.dataTransfer.files?.[0];
+                            if (droppedFile) {
+                              void handleUploadFitForSingleRider(slot.id, droppedFile);
+                            }
+                          }}
+                          className={`flex items-center gap-2 rounded-md border px-2.5 py-1.5 transition-colors ${
+                            isDropHover
+                              ? 'border-emerald-400 bg-emerald-500/15 ring-1 ring-emerald-400/60'
+                              : isLead
+                                ? 'border-[#E5731B]/60 bg-[#E5731B]/10'
+                                : 'border-white/[0.08] bg-[#111317]'
+                          }`}
+                        >
+                          <span className="w-5 shrink-0 font-mono text-[10px] font-bold tabular-nums text-slate-400">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: slot.color }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                value={slot.name}
+                                onChange={(e) => renameRosterRider(slot.id, e.target.value)}
+                                className="min-w-0 flex-1 bg-transparent text-xs font-semibold text-white focus:outline-none"
+                              />
+                              {isLead && (
+                                <span className="shrink-0 rounded bg-[#E5731B] px-1.5 py-0.5 font-mono text-[9px] font-bold text-[#0A0D14]">
+                                  LEAD
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px]">
+                              {linkedFile ? (
+                                <span className="truncate text-emerald-400">
+                                  ✓ {linkedFile}
+                                  {matchedGroup?.telemetry?.summary.avgPowerW
+                                    ? ` · ${Math.round(matchedGroup.telemetry.summary.avgPowerW)}W`
+                                    : isLead && ride?.summary.avgPowerW
+                                      ? ` · ${Math.round(ride.summary.avgPowerW)}W`
+                                      : ''}
+                                </span>
+                              ) : (
+                                <span className="truncate text-slate-500">
+                                  Expects {expectedHint}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              onClick={() => {
+                                setSingleRiderUploadId(slot.id);
+                                singleRiderFitInputRef.current?.click();
+                              }}
+                              title={`Upload or drop ${expectedHint} for ${slot.name}`}
+                              className="rounded border border-white/10 bg-[#20242B] px-1.5 py-1 text-[10px] font-medium text-slate-200 hover:border-[#E5731B]/70 hover:text-white"
+                            >
+                              {linkedFile ? 'Swap' : '.FIT/.GPX'}
+                            </button>
+                            {!isLead && (
+                              <button
+                                onClick={() => promoteRiderToLead(slot.id)}
+                                title="Set as Lead Rider (#1)"
+                                className="rounded p-1 text-slate-400 hover:bg-[#E5731B]/20 hover:text-[#FDBA74]"
+                              >
+                                <Crown className="h-3 w-3" />
+                              </button>
+                            )}
+                            <button
+                              onClick={() => moveRosterRider(idx, -1)}
+                              disabled={idx === 0}
+                              title="Move up"
+                              className="rounded p-1 text-slate-500 hover:text-white disabled:opacity-25"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => moveRosterRider(idx, 1)}
+                              disabled={idx === pelotonRoster.length - 1}
+                              title="Move down"
+                              className="rounded p-1 text-slate-500 hover:text-white disabled:opacity-25"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => removeRosterRider(slot.id)}
+                              title="Remove rider"
+                              className="rounded p-1 text-slate-500 hover:text-rose-400"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-dashed border-white/10 bg-[#111317] px-3 py-2.5 text-[11px] text-slate-400">
+                    No riders added yet. Type your peloton names above (e.g. <span className="font-mono text-slate-200">Balo, Tunde, Chidi, Sola</span>) or drop <span className="font-mono text-slate-200">Balo.FITT</span> / <span className="font-mono text-slate-200">Balo.gpx</span> files here to auto-populate the roster.
+                  </div>
+                )}
               </div>
 
               {/* Optional Multi-Cam & Multi-Rider Preloads: Rear-Cam PiP + Ghost PR + Group Ride FITs */}
@@ -2020,8 +2730,8 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                 )}
               </div>
 
-              {/* 1. INTRO SLATE */}
-              <div className="rounded-lg border border-white/[0.08] bg-[#181B20] p-4 space-y-3">
+              {/* 1. INTRO SLATE (7s VELONG HIT INTRO + 12-RIDER ROSTER) */}
+              <div className="rounded-lg border border-[#E5731B]/30 bg-[#181B20] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-white">
                     <input
@@ -2030,23 +2740,53 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                       onChange={(e) =>
                         setIntroSlate((prev) => ({ ...prev, enabled: e.target.checked }))
                       }
-                      className="h-3.5 w-3.5 rounded accent-[#2563EB]"
+                      className="h-3.5 w-3.5 rounded accent-[#E5731B]"
                     />
-                    Intro Opening Slate
+                    Velong Community Hit Intro &amp; Peloton Roll-Call
                   </label>
-                  <div className="flex items-center gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                    <select
+                      value={introSlate.style ?? 'velong-hype'}
+                      onChange={(e) =>
+                        setIntroSlate((prev) => ({
+                          ...prev,
+                          style: e.target.value as 'velong-hype' | 'peloton-classic',
+                        }))
+                      }
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-white"
+                    >
+                      <option value="velong-hype">Velong 72T Hit Intro</option>
+                      <option value="peloton-classic">Classic Roll-Call</option>
+                    </select>
+                    <select
+                      value={introSlate.soundMode ?? 'freewheel-drop'}
+                      onChange={(e) =>
+                        setIntroSlate((prev) => ({
+                          ...prev,
+                          soundMode: e.target.value as
+                            | 'freewheel-drop'
+                            | 'freewheel-pure'
+                            | 'off',
+                        }))
+                      }
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-white"
+                    >
+                      <option value="freewheel-drop">72T Buzz + Drop Beat</option>
+                      <option value="freewheel-pure">Pure 72T Freewheel</option>
+                      <option value="off">Silent</option>
+                    </select>
                     <label className="flex items-center gap-1.5 text-slate-400">
                       Duration
                       <input
                         type="number"
-                        min={2}
-                        max={8}
+                        min={3}
+                        max={12}
                         step={0.5}
                         value={introSlate.durationSec}
                         onChange={(e) =>
                           setIntroSlate((prev) => ({
                             ...prev,
-                            durationSec: Math.max(2, Math.min(8, Number(e.target.value) || 3)),
+                            durationSec: Math.max(3, Math.min(12, Number(e.target.value) || 7)),
                           }))
                         }
                         className="w-14 rounded border border-white/10 bg-[#111317] px-1.5 py-1 font-mono text-xs tabular-nums text-white"
@@ -2062,7 +2802,7 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                         }
                         className="h-3.5 w-3.5 rounded accent-[#2563EB]"
                       />
-                      FT Sponsor Strip
+                      FT Sponsor
                     </label>
                   </div>
                 </div>
@@ -2115,16 +2855,69 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                         className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#2563EB] focus:outline-none"
                       />
                     </div>
-                    <div className="sm:col-span-2">
-                      <label className="mb-1 block text-[10px] text-slate-400">
-                        Starting Rider Roster (comma-separated)
-                      </label>
-                      <input
-                        value={rosterInput}
-                        onChange={(e) => setRosterInput(e.target.value)}
-                        placeholder="e.g. Alex M., Sam R., Velong Peloton"
-                        className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs text-white focus:border-[#2563EB] focus:outline-none"
-                      />
+                    <div className="sm:col-span-2 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] text-slate-400">
+                          Starting Peloton Roster ({pelotonRoster.length}/{MAX_PELOTON_RIDERS} riders — #1 is Lead Rider)
+                        </label>
+                        <button
+                          onClick={() => setStep(1)}
+                          className="text-[10px] font-medium text-[#FDBA74] hover:underline"
+                        >
+                          Manage .FITT Links in Step 1 →
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {pelotonRoster.map((slot, idx) => (
+                          <span
+                            key={slot.id}
+                            className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-semibold ${
+                              idx === 0
+                                ? 'border-[#E5731B]/70 bg-[#E5731B]/20 text-white'
+                                : 'border-white/10 bg-[#111317] text-slate-200'
+                            }`}
+                          >
+                            <span className="font-mono text-[9.5px] text-slate-400">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <span>{slot.name}</span>
+                            {idx === 0 && (
+                              <span className="rounded bg-[#E5731B] px-1 text-[8.5px] font-bold text-[#080C16]">
+                                LEAD
+                              </span>
+                            )}
+                            <button
+                              onClick={() => removeRosterRider(slot.id)}
+                              className="text-slate-400 hover:text-rose-300"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                        {pelotonRoster.length < MAX_PELOTON_RIDERS && (
+                          <div className="inline-flex items-center gap-1">
+                            <input
+                              value={newRiderName}
+                              onChange={(e) => setNewRiderName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  addRidersToRoster(newRiderName);
+                                }
+                              }}
+                              placeholder="+ Add rider..."
+                              className="w-32 rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-white placeholder:text-slate-500 focus:border-[#E5731B] focus:outline-none"
+                            />
+                            <button
+                              onClick={() => addRidersToRoster(newRiderName)}
+                              disabled={!newRiderName.trim()}
+                              className="rounded bg-[#E5731B] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#cc6314] disabled:opacity-40"
+                            >
+                              Add
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}

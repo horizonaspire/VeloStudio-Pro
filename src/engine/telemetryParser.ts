@@ -7,6 +7,7 @@ import type {
   LapSplit,
   RideTelemetry,
   SegmentZone,
+  StudioProject,
   TelemetrySample,
   VideoClip,
 } from '../types/studio';
@@ -1095,7 +1096,7 @@ function decodeFitData(
 
 export async function parseTelemetryFile(file: File): Promise<RideTelemetry> {
   const lower = file.name.toLowerCase();
-  if (lower.endsWith('.fit')) {
+  if (lower.endsWith('.fit') || lower.endsWith('.fitt')) {
     const buf = await file.arrayBuffer();
     return parseFit(buf, file.name);
   }
@@ -1107,7 +1108,7 @@ export async function parseTelemetryFile(file: File): Promise<RideTelemetry> {
     return parseTcx(text, file.name);
   }
   throw new Error(
-    'Unsupported telemetry format. Please import a Garmin .FIT or Strava .GPX / .TCX file.'
+    'Unsupported telemetry format. Please import a Garmin .FIT / .FITT or Strava .GPX / .TCX file.'
   );
 }
 
@@ -1130,11 +1131,17 @@ export function computeTimelinePlacements(clips: VideoClip[]): {
   const placements: TimelineClipPlacement[] = [];
   let cursor = 0;
   let rideCursor = 0;
+  let maxEnd = 0;
 
   for (const clip of clips) {
     const sourceSpan = Math.max(0.5, clip.trimEndSec - clip.trimStartSec);
     const speed = Math.max(0.25, clip.speedMultiplier);
     const timelineDuration = sourceSpan / speed;
+    const clipStart =
+      typeof clip.timelineStartSec === 'number' && Number.isFinite(clip.timelineStartSec)
+        ? Math.max(0, clip.timelineStartSec)
+        : cursor;
+    const clipEnd = clipStart + timelineDuration;
     const clipRideStart =
       typeof clip.rideStartSec === 'number' && Number.isFinite(clip.rideStartSec)
         ? Math.max(0, clip.rideStartSec)
@@ -1142,17 +1149,112 @@ export function computeTimelinePlacements(clips: VideoClip[]): {
     const clipRideEnd = clipRideStart + sourceSpan;
     placements.push({
       clip,
-      timelineStartSec: cursor,
-      timelineEndSec: cursor + timelineDuration,
+      timelineStartSec: clipStart,
+      timelineEndSec: clipEnd,
       timelineDurationSec: timelineDuration,
       rideStartSec: clipRideStart,
       rideEndSec: clipRideEnd,
     });
-    cursor += timelineDuration;
+    cursor = Math.max(cursor, clipEnd);
+    maxEnd = Math.max(maxEnd, clipEnd);
     rideCursor = clipRideEnd;
   }
 
-  return { placements, totalDurationSec: Math.max(1, cursor) };
+  return { placements, totalDurationSec: Math.max(1, maxEnd) };
+}
+
+export interface SequenceCardsLayout {
+  introDur: number;
+  introStartSec: number;
+  introEndSec: number;
+  clipsEndFullSec: number;
+  mvrDur: number;
+  mvrStartSec: number;
+  mvrEndSec: number;
+  outroDur: number;
+  outroStartSec: number;
+  outroEndSec: number;
+  fullTimelineSec: number;
+}
+
+/**
+ * Shared full-timeline layout for Intro Slate, V1 clips span, MVR Card, and Outro Card.
+ * Preserves backward compatibility when timelineStartSec is unset, and supports
+ * arbitrary user-dragged placements with black-space gaps when set.
+ */
+export function computeSequenceCardsLayout(
+  project: Pick<StudioProject, 'introSlate' | 'mvrCard' | 'outroCard' | 'hud'>,
+  totalDurationSec: number,
+  overrides?: {
+    enableIntro?: boolean;
+    enableMvr?: boolean;
+    enableOutro?: boolean;
+  }
+): SequenceCardsLayout {
+  const introEnabled =
+    overrides?.enableIntro !== undefined
+      ? overrides.enableIntro
+      : Boolean(project.introSlate?.enabled);
+  const introDur = introEnabled
+    ? Math.max(2, project.introSlate?.durationSec || 7)
+    : 0;
+  const introStartSec = 0;
+  const introEndSec = introDur;
+
+  const clipsEndFullSec = introDur + Math.max(0, totalDurationSec);
+
+  const mvrEnabled =
+    overrides?.enableMvr !== undefined
+      ? overrides.enableMvr
+      : Boolean(project.mvrCard?.enabled);
+  const mvrDur = mvrEnabled
+    ? Math.max(2, project.mvrCard?.durationSec || 4)
+    : 0;
+  const mvrStartSec =
+    typeof project.mvrCard?.timelineStartSec === 'number' &&
+    Number.isFinite(project.mvrCard.timelineStartSec)
+      ? Math.max(0, project.mvrCard.timelineStartSec)
+      : clipsEndFullSec;
+  const mvrEndSec = mvrStartSec + mvrDur;
+
+  const defaultOutroEnabled = project.outroCard
+    ? project.outroCard.enabled
+    : project.hud.showOutroCard;
+  const outroEnabled =
+    overrides?.enableOutro !== undefined
+      ? overrides.enableOutro
+      : defaultOutroEnabled;
+  const outroDur = outroEnabled
+    ? Math.max(2, project.outroCard?.durationSec || 4)
+    : 0;
+  const defaultOutroStart = mvrDur > 0 ? mvrEndSec : clipsEndFullSec;
+  const outroStartSec =
+    typeof project.outroCard?.timelineStartSec === 'number' &&
+    Number.isFinite(project.outroCard.timelineStartSec)
+      ? Math.max(0, project.outroCard.timelineStartSec)
+      : defaultOutroStart;
+  const outroEndSec = outroStartSec + outroDur;
+
+  const fullTimelineSec = Math.max(
+    1,
+    clipsEndFullSec,
+    mvrDur > 0 ? mvrEndSec : 0,
+    outroDur > 0 ? outroEndSec : 0
+  );
+
+  return {
+    introDur,
+    introStartSec,
+    introEndSec,
+    clipsEndFullSec,
+    mvrDur,
+    mvrStartSec,
+    mvrEndSec,
+    outroDur,
+    outroStartSec,
+    outroEndSec,
+    fullTimelineSec,
+  };
 }
 
 /**
