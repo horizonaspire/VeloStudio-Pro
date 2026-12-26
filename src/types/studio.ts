@@ -140,6 +140,8 @@ export interface VideoClip {
   sourceDurationSec: number;
   trimStartSec: number;
   trimEndSec: number;
+  /** Optional explicit starting ride second inside the shared FIT/GPX file for multi-clip mixes */
+  rideStartSec?: number;
   speedMultiplier: number; // 0.5x to 8x
   colorLook: ColorLook;
   stabilize: boolean;

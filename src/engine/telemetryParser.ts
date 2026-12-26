@@ -1135,16 +1135,21 @@ export function computeTimelinePlacements(clips: VideoClip[]): {
     const sourceSpan = Math.max(0.5, clip.trimEndSec - clip.trimStartSec);
     const speed = Math.max(0.25, clip.speedMultiplier);
     const timelineDuration = sourceSpan / speed;
+    const clipRideStart =
+      typeof clip.rideStartSec === 'number' && Number.isFinite(clip.rideStartSec)
+        ? Math.max(0, clip.rideStartSec)
+        : rideCursor;
+    const clipRideEnd = clipRideStart + sourceSpan;
     placements.push({
       clip,
       timelineStartSec: cursor,
       timelineEndSec: cursor + timelineDuration,
       timelineDurationSec: timelineDuration,
-      rideStartSec: rideCursor,
-      rideEndSec: rideCursor + sourceSpan,
+      rideStartSec: clipRideStart,
+      rideEndSec: clipRideEnd,
     });
     cursor += timelineDuration;
-    rideCursor += sourceSpan;
+    rideCursor = clipRideEnd;
   }
 
   return { placements, totalDurationSec: Math.max(1, cursor) };

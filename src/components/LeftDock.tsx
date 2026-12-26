@@ -92,6 +92,7 @@ interface LeftDockProps {
   onExportProjectJson: () => void;
   onImportProjectJson: (file: File) => void;
   onResetDemo: () => void;
+  onOpenNewProjectWizard: () => void;
   selectedCutClipId: string | null;
   onApplyTransition: (
     clipId: string,
@@ -493,6 +494,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   onExportProjectJson,
   onImportProjectJson,
   onResetDemo,
+  onOpenNewProjectWizard,
   selectedCutClipId,
   onApplyTransition,
   onApplyTransitionToAll,
@@ -688,6 +690,22 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       {/* PANEL 1: MEDIA, TELEMETRY & AUTO-HIGHLIGHTS */}
       {activeTab === 'media' && (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
+          <button
+            onClick={onOpenNewProjectWizard}
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-[#E5731B]/50 bg-[#1B2028] px-3 py-2.5 text-left transition-colors hover:border-[#E5731B] hover:bg-[#222834]"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                <Sparkles className="h-3.5 w-3.5 text-[#E5731B] shrink-0" />
+                New Ride Project &amp; Quick Mix
+              </div>
+              <div className="mt-0.5 text-[10px] text-slate-400">
+                Preload FIT stats, climbs, Intro, MVR &amp; Outro — skip Demo
+              </div>
+            </div>
+            <Plus className="h-4 w-4 shrink-0 text-[#E5731B]" />
+          </button>
+
           <section className="space-y-2.5">
             <h2 className="text-xs font-semibold text-slate-300">Import Ride Media</h2>
             <div className="grid grid-cols-2 gap-2">
@@ -2370,6 +2388,13 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 Auto-saved {lastAutosaveLabel}
               </span>
             </div>
+            <button
+              onClick={onOpenNewProjectWizard}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[#E5731B] px-3 py-2 text-xs font-semibold text-white hover:bg-[#cc6314] transition-colors whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              New Ride Project / Quick Mix Wizard
+            </button>
             <div className="space-y-1">
               <label className="text-[10px] font-medium text-slate-400">
                 Session / Project Name

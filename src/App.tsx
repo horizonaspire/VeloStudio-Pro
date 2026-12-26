@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, MonitorDown, Redo2, Undo2, Upload, WifiOff } from 'lucide-react';
+import { Download, MonitorDown, Plus, Redo2, RefreshCw, Undo2, Upload, WifiOff } from 'lucide-react';
 import {
   createDefaultWidgetOffsets,
   createDemoRideTelemetry,
@@ -43,12 +43,18 @@ import {
   readVideoCreationEpochMs,
 } from './engine/telemetryParser';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { useAppUpdater } from './hooks/useAppUpdater';
 import { LeftDock, type LeftTab } from './components/LeftDock';
 import { RightInspector, type SelectionTarget } from './components/RightInspector';
 import { PreviewStage } from './components/PreviewStage';
 import { SourceMonitor } from './components/SourceMonitor';
 import { PremiereTimeline } from './components/PremiereTimeline';
 import { AddStyleModal } from './components/AddStyleModal';
+import { AppUpdateModal } from './components/AppUpdateModal';
+import {
+  NewProjectWizardModal,
+  type WizardBuildPayload,
+} from './components/NewProjectWizardModal';
 import {
   DesktopInstallModal,
   ExportModal,
@@ -225,7 +231,9 @@ export default function App() {
   // Modals
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [addStyleModalOpen, setAddStyleModalOpen] = useState(false);
+  const [newProjectWizardOpen, setNewProjectWizardOpen] = useState(false);
 
   const activeCustomStyle = useMemo(
     () =>
@@ -261,6 +269,7 @@ export default function App() {
 
   const pwa = usePWAInstall();
   const isOnline = useOnlineStatus();
+  const updater = useAppUpdater();
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -1755,6 +1764,145 @@ export default function App() {
       .catch(() => {});
   };
 
+  const handleCompleteNewProjectWizard = (payload: WizardBuildPayload) => {
+    const { project: nextProject, ride: nextRide, clipFiles, musicFile, autoDetectLocationNames } =
+      payload;
+
+    setIsPlaying(false);
+    setSelection(null);
+    setRide(nextRide);
+    setGhostRide(null);
+    setProject(nextProject);
+    saveAutosaveProject(nextProject);
+    setSavedProjects(saveProjectToLibrary(nextProject));
+
+    // Populate Media Bin strictly with the user's newly loaded clips (zero Demo clips)
+    const nextBin: MediaBinItem[] = nextProject.clips.map((c) => ({
+      id: `bin-${c.id}`,
+      name: c.name,
+      sourceType: 'file',
+      videoUrl: c.videoUrl,
+      creationEpochMs: c.creationEpochMs,
+      durationSec: c.sourceDurationSec,
+      inSec: c.trimStartSec,
+      outSec: c.trimEndSec,
+    }));
+    setMediaBin(nextBin);
+    setActiveSourceBinId(nextBin[0]?.id ?? null);
+
+    // Register raw files and attach HTMLVideoElements (+ auto-transcode HEVC/MKV if needed)
+    const fileLookup = new Map(clipFiles.map((cf) => [cf.id, cf]));
+    nextProject.clips.forEach((clip) => {
+      const entry = fileLookup.get(clip.id);
+      if (entry) {
+        rawFileMapRef.current.set(clip.id, entry.file);
+        binFileMapRef.current.set(`bin-${clip.id}`, entry.file);
+      }
+      if (entry?.needsTranscode) {
+        void transcodeFileToPlayableUrl(entry.file, clip.id);
+      } else if (clip.videoUrl) {
+        const vid = attachVideoElement(clip.id, clip.videoUrl);
+        if (entry) {
+          vid.onloadedmetadata = () => {
+            window.setTimeout(() => {
+              const live = videoElementsRef.current.get(clip.id);
+              if (live && live.videoWidth === 0) {
+                void transcodeFileToPlayableUrl(entry.file, clip.id);
+              }
+            }, 550);
+          };
+        }
+      }
+    });
+
+    // Attach optional music track + beat detection
+    if (musicFile && nextProject.audio.musicUrl) {
+      if (!musicAudioRef.current) {
+        musicAudioRef.current = new Audio();
+        musicAudioRef.current.crossOrigin = 'anonymous';
+      }
+      musicAudioRef.current.src = nextProject.audio.musicUrl;
+      musicAudioRef.current.loop = true;
+      const { totalDurationSec: mixDur } = computeTimelinePlacements(nextProject.clips);
+      detectAudioBeatsFromUrl(nextProject.audio.musicUrl, Math.max(mixDur, 30))
+        .then((detected) => {
+          setProject((prev) =>
+            prev.id === nextProject.id ? { ...prev, beatSync: detected } : prev
+          );
+        })
+        .catch(() => {});
+    }
+
+    setPlayheadSec(0);
+    setLeftTab('media');
+    const segCount = nextProject.segments?.length ?? 0;
+    notify(
+      `Created "${nextProject.name}" · ${nextProject.clips.length} clip${
+        nextProject.clips.length === 1 ? '' : 's'
+      }, ${segCount} climbs/sprints & FIT cards ready.`
+    );
+
+    // Optional background reverse-geocoding for real town/road names along the new FIT GPS route
+    const initialWaypoints = nextProject.locationWaypoints ?? [];
+    if (autoDetectLocationNames && nextRide.samples.length > 0 && initialWaypoints.length > 0) {
+      void (async () => {
+        const updated: LocationWaypoint[] = [];
+        for (const wp of initialWaypoints) {
+          const rideSec = mapTimelineToRideTime(
+            wp.timeSec,
+            nextProject.clips,
+            0,
+            nextRide.summary.durationSec
+          );
+          const sample =
+            nextRide.samples.find((s) => s.timeSec >= rideSec) ??
+            nextRide.samples[nextRide.samples.length - 1];
+          let areaName = wp.areaName;
+          let subArea = wp.subArea;
+          try {
+            const ctrl = new AbortController();
+            const timer = window.setTimeout(() => ctrl.abort(), 3000);
+            const res = await fetch(
+              `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${sample.lat.toFixed(
+                5
+              )}&lon=${sample.lon.toFixed(5)}&zoom=14`,
+              { signal: ctrl.signal }
+            );
+            window.clearTimeout(timer);
+            if (res.ok) {
+              const data = (await res.json()) as {
+                name?: string;
+                address?: Record<string, string>;
+              };
+              const addr = data.address ?? {};
+              const place =
+                data.name ||
+                addr.road ||
+                addr.neighbourhood ||
+                addr.suburb ||
+                addr.village ||
+                addr.town ||
+                addr.city;
+              const region = addr.suburb || addr.town || addr.city || addr.county;
+              if (place) {
+                areaName = place;
+                if (region && region !== place) {
+                  subArea = `${region} · Km ${sample.distanceKm.toFixed(1)}`;
+                }
+              }
+            }
+          } catch {
+            // Keep FIT-derived elevation/sector fallback
+          }
+          updated.push({ ...wp, areaName, subArea });
+        }
+        setProject((prev) =>
+          prev.id === nextProject.id ? { ...prev, locationWaypoints: updated } : prev
+        );
+      })();
+    }
+  };
+
   const handleSplitClipAt = (clipId: string, splitTimelineSec: number) => {
     const p = placements.find((pl) => pl.clip.id === clipId);
     if (!p) return;
@@ -3159,7 +3307,7 @@ export default function App() {
           )}
         </nav>
 
-        {/* Zone 3: Undo / Redo + Primary Export Action */}
+        {/* Zone 3: Undo / Redo + Updates + Primary Export Action */}
         <div className="flex items-center gap-2 shrink-0">
           <div className="flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#111317] p-0.5">
             <button
@@ -3179,6 +3327,29 @@ export default function App() {
               <Redo2 className="h-3.5 w-3.5" />
             </button>
           </div>
+          <button
+            onClick={() => setNewProjectWizardOpen(true)}
+            title="Start a clean ride project or Quick Video Mix from your video(s) + .FIT file"
+            className="flex items-center gap-1.5 rounded-md border border-[#E5731B]/60 bg-[#E5731B]/15 px-2.5 py-1.5 text-xs font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New Ride
+          </button>
+          <button
+            onClick={() => setUpdateModalOpen(true)}
+            title="Check for updates from GitHub or AI Studio"
+            className="relative flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#111317] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-[#3B82F6]/60 hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-[#60A5FA] ${
+                updater.checking || updater.applying ? 'animate-spin' : ''
+              }`}
+            />
+            Updates
+            {updater.hasPendingUpdate && (
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            )}
+          </button>
           <button
             onClick={() => setExportModalOpen(true)}
             className="flex items-center gap-1.5 rounded-md bg-[#2563EB] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
@@ -3279,6 +3450,7 @@ export default function App() {
             setSelection(null);
             notify('Reset workspace to Alpine Pass demo ride.');
           }}
+          onOpenNewProjectWizard={() => setNewProjectWizardOpen(true)}
           selectedCutClipId={
             selection?.kind === 'transition' || selection?.kind === 'clip'
               ? selection.id
@@ -3550,8 +3722,33 @@ export default function App() {
         canNativePrompt={pwa.canNativePrompt}
         isInstalled={pwa.isInstalled}
         isIOS={pwa.isIOS}
+        defaultStudioUrl={updater.config.studioUrl}
+        defaultGithubRepo={updater.config.githubRepo}
+        defaultGithubBranch={updater.config.githubBranch}
         onClose={() => setInstallModalOpen(false)}
         onTriggerNativeInstall={pwa.triggerNativeInstall}
+        onOpenUpdater={() => setUpdateModalOpen(true)}
+      />
+
+      <AppUpdateModal
+        open={updateModalOpen}
+        isInstalled={pwa.isInstalled}
+        isElectronDesktop={updater.isElectronDesktop}
+        config={updater.config}
+        status={updater.status}
+        checking={updater.checking}
+        applying={updater.applying}
+        swUpdateReady={updater.swUpdateReady}
+        hasPendingUpdate={updater.hasPendingUpdate}
+        error={updater.error}
+        steps={updater.steps}
+        lastMessage={updater.lastMessage}
+        onClose={() => setUpdateModalOpen(false)}
+        onUpdateConfig={updater.updateConfig}
+        onCheckForUpdates={updater.checkForUpdates}
+        onApplyGitHubLocalUpdate={updater.applyGitHubLocalUpdate}
+        onApplyStudioCacheRefresh={updater.applyStudioCacheRefresh}
+        onOpenInstallModal={() => setInstallModalOpen(true)}
       />
 
       <AddStyleModal
@@ -3559,6 +3756,12 @@ export default function App() {
         existingCustomCount={customStyles.length}
         onClose={() => setAddStyleModalOpen(false)}
         onImportStyles={handleImportCustomStyles}
+      />
+
+      <NewProjectWizardModal
+        open={newProjectWizardOpen}
+        onClose={() => setNewProjectWizardOpen(false)}
+        onComplete={handleCompleteNewProjectWizard}
       />
 
       {/* OFFLINE INDICATOR (PWA) */}

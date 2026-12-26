@@ -84,11 +84,424 @@ function runFfmpegTranscode(inputPath: string, outputPath: string): Promise<{ du
   });
 }
 
+function parseGitHubRepoSlug(raw: unknown): { owner: string; repo: string; slug: string } | null {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+
+  // Accept full GitHub HTTPS or SSH URLs and normalize to owner/repo
+  const httpsMatch = cleaned.match(/^https?:\/\/github\.com\/([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i);
+  const sshMatch = cleaned.match(/^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i);
+  if (httpsMatch) {
+    cleaned = `${httpsMatch[1]}/${httpsMatch[2]}`;
+  } else if (sshMatch) {
+    cleaned = `${sshMatch[1]}/${sshMatch[2]}`;
+  }
+
+  const parts = cleaned.replace(/^\/+|\/+$/g, '').split('/');
+  if (parts.length !== 2) return null;
+  const [owner, rawRepo] = parts;
+  const repo = rawRepo.replace(/\.git$/i, '');
+  const segPattern = /^[a-zA-Z0-9._-]{1,100}$/;
+  if (!segPattern.test(owner) || !segPattern.test(repo)) return null;
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  return { owner, repo, slug: `${owner}/${repo}` };
+}
+
+function parseSafeGitBranch(raw: unknown): string {
+  if (typeof raw !== 'string') return 'main';
+  const branch = raw.trim();
+  if (!branch) return 'main';
+  if (
+    !/^[a-zA-Z0-9._/-]{1,80}$/.test(branch) ||
+    branch.startsWith('-') ||
+    branch.startsWith('/') ||
+    branch.endsWith('/') ||
+    branch.includes('..') ||
+    branch.includes('@{')
+  ) {
+    return 'main';
+  }
+  return branch;
+}
+
+function isLoopbackLocalRequest(req: express.Request): boolean {
+  if (req.headers['x-forwarded-for']) return false;
+  const remote = req.socket?.remoteAddress || '';
+  const isLoopbackIp =
+    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  const isLocalHost =
+    hostHeader === 'localhost' ||
+    hostHeader.startsWith('localhost:') ||
+    hostHeader === '127.0.0.1' ||
+    hostHeader.startsWith('127.0.0.1:') ||
+    hostHeader === '[::1]' ||
+    hostHeader.startsWith('[::1]:');
+  return isLoopbackIp && isLocalHost;
+}
+
+function runSafeProcess(
+  command: string,
+  args: string[],
+  cwd: string,
+  timeoutMs = 30000
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(command, args, {
+      cwd,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGTERM');
+      reject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+function readAppPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string };
+    return typeof parsed.version === 'string' && parsed.version ? parsed.version : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+async function readLocalGitInfo(cwd: string) {
+  const hasGit = fs.existsSync(path.join(cwd, '.git'));
+  if (!hasGit) {
+    return {
+      hasGit: false,
+      branch: null as string | null,
+      commitSha: null as string | null,
+      shortSha: null as string | null,
+      commitDate: null as string | null,
+      commitMessage: null as string | null,
+      detectedGithubRepo: null as string | null,
+      dirty: false,
+    };
+  }
+
+  try {
+    const [headRes, branchRes, logRes, remoteRes, statusRes] = await Promise.all([
+      runSafeProcess('git', ['rev-parse', 'HEAD'], cwd, 5000),
+      runSafeProcess('git', ['rev-parse', '--abbrev-ref', 'HEAD'], cwd, 5000),
+      runSafeProcess('git', ['log', '-1', '--format=%cI%n%s'], cwd, 5000),
+      runSafeProcess('git', ['remote', 'get-url', 'origin'], cwd, 5000),
+      runSafeProcess('git', ['status', '--porcelain'], cwd, 5000),
+    ]);
+
+    const commitSha = headRes.code === 0 ? headRes.stdout : null;
+    const branch = branchRes.code === 0 && branchRes.stdout !== 'HEAD' ? branchRes.stdout : null;
+    const logLines = logRes.code === 0 ? logRes.stdout.split('\n') : [];
+    const parsedRemote = remoteRes.code === 0 ? parseGitHubRepoSlug(remoteRes.stdout) : null;
+
+    return {
+      hasGit: true,
+      branch,
+      commitSha,
+      shortSha: commitSha ? commitSha.slice(0, 7) : null,
+      commitDate: logLines[0] || null,
+      commitMessage: logLines[1] || null,
+      detectedGithubRepo: parsedRemote?.slug ?? null,
+      dirty: statusRes.code === 0 && statusRes.stdout.length > 0,
+    };
+  } catch {
+    return {
+      hasGit: false,
+      branch: null,
+      commitSha: null,
+      shortSha: null,
+      commitDate: null,
+      commitMessage: null,
+      detectedGithubRepo: null,
+      dirty: false,
+    };
+  }
+}
+
+async function fetchGitHubLatestInfo(owner: string, repo: string, branch: string) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'VeloStudio-Pro-Updater/1.0',
+    };
+    const commitUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(branch)}`;
+    const commitResp = await fetch(commitUrl, { headers, signal: controller.signal });
+    if (!commitResp.ok) {
+      const reason =
+        commitResp.status === 404
+          ? `Repository "${owner}/${repo}" or branch "${branch}" was not found (or is private).`
+          : commitResp.status === 403
+          ? 'GitHub API rate limit reached. Try again in a few minutes.'
+          : `GitHub returned HTTP ${commitResp.status}.`;
+      return { ok: false as const, error: reason };
+    }
+    const commitData = (await commitResp.json()) as {
+      sha?: string;
+      html_url?: string;
+      commit?: {
+        message?: string;
+        committer?: { date?: string };
+        author?: { date?: string; name?: string };
+      };
+    };
+
+    let releaseTag: string | null = null;
+    let releaseUrl: string | null = null;
+    try {
+      const relUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`;
+      const relResp = await fetch(relUrl, { headers, signal: controller.signal });
+      if (relResp.ok) {
+        const relData = (await relResp.json()) as { tag_name?: string; html_url?: string };
+        releaseTag = relData.tag_name ?? null;
+        releaseUrl = relData.html_url ?? null;
+      }
+    } catch {
+      // Optional release metadata
+    }
+
+    const sha = typeof commitData.sha === 'string' ? commitData.sha : '';
+    const fullMessage = commitData.commit?.message ?? '';
+    const fallbackHtmlUrl = `https://github.com/${owner}/${repo}/commits/${encodeURIComponent(branch)}`;
+    const safeCommitHtmlUrl =
+      typeof commitData.html_url === 'string' && commitData.html_url.startsWith('https://github.com/')
+        ? commitData.html_url
+        : fallbackHtmlUrl;
+    const safeReleaseUrl =
+      typeof releaseUrl === 'string' && releaseUrl.startsWith('https://github.com/')
+        ? releaseUrl
+        : null;
+
+    return {
+      ok: true as const,
+      repo: `${owner}/${repo}`,
+      branch,
+      sha,
+      shortSha: sha.slice(0, 7),
+      message: fullMessage.split('\n')[0] || 'Latest commit',
+      date: commitData.commit?.committer?.date || commitData.commit?.author?.date || null,
+      author: commitData.commit?.author?.name || null,
+      htmlUrl: safeCommitHtmlUrl,
+      releaseTag,
+      releaseUrl: safeReleaseUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : 'Unable to reach GitHub.',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function startServer() {
   const app = express();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, transcoder: 'ffmpeg-h264' });
+    res.json({ ok: true, transcoder: 'ffmpeg-h264', version: readAppPackageVersion() });
+  });
+
+  // Check local version, local git status, and optional GitHub repository latest commit
+  app.get('/api/app-update/status', async (req, res) => {
+    const cwd = process.cwd();
+    const version = readAppPackageVersion();
+    const localMachine = isLoopbackLocalRequest(req);
+    const localGit = await readLocalGitInfo(cwd);
+    const requestedRepo = parseGitHubRepoSlug(req.query.repo);
+    const targetRepo =
+      requestedRepo ??
+      (localGit.detectedGithubRepo ? parseGitHubRepoSlug(localGit.detectedGithubRepo) : null);
+    const branch = parseSafeGitBranch(
+      typeof req.query.branch === 'string' && req.query.branch.trim()
+        ? req.query.branch
+        : localGit.branch || 'main'
+    );
+
+    let github: Awaited<ReturnType<typeof fetchGitHubLatestInfo>> | null = null;
+    if (targetRepo) {
+      github = await fetchGitHubLatestInfo(targetRepo.owner, targetRepo.repo, branch);
+    }
+
+    const updateAvailable = Boolean(
+      github &&
+        github.ok &&
+        github.sha &&
+        localGit.commitSha &&
+        github.sha !== localGit.commitSha
+    );
+
+    res.json({
+      version,
+      environment: localMachine ? 'local-computer' : 'cloud-hosted',
+      canLocalGitPull: localMachine && localGit.hasGit,
+      localGit: {
+        hasGit: localGit.hasGit,
+        branch: localGit.branch,
+        commitSha: localGit.commitSha,
+        shortSha: localGit.shortSha,
+        commitDate: localGit.commitDate,
+        commitMessage: localGit.commitMessage,
+        detectedGithubRepo: localGit.detectedGithubRepo,
+        dirty: localGit.dirty,
+      },
+      github,
+      updateAvailable,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Pull latest update from GitHub strictly when running locally on the user's computer
+  app.post('/api/app-update/apply', express.json({ limit: '64kb' }), async (req, res) => {
+    if (!isLoopbackLocalRequest(req)) {
+      res.status(403).json({
+        ok: false,
+        error:
+          'Direct git pull updates are only enabled when VeloStudio Pro is running locally on your computer (http://localhost:3000). On hosted builds, refresh via Studio / PWA update.',
+      });
+      return;
+    }
+
+    const cwd = process.cwd();
+    const localGit = await readLocalGitInfo(cwd);
+    if (!localGit.hasGit) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'This local folder is not connected to a Git repository yet. Clone your GitHub repo locally (or run Install-Local-From-GitHub.bat from the Desktop Kit) to enable 1-click GitHub updates.',
+      });
+      return;
+    }
+
+    if (localGit.dirty) {
+      res.status(409).json({
+        ok: false,
+        error:
+          'Local uncommitted changes were detected in this folder. Commit or stash your local edits first so updating from GitHub does not overwrite your work.',
+      });
+      return;
+    }
+
+    const branch = parseSafeGitBranch(req.body?.branch || localGit.branch || 'main');
+    const steps: string[] = [];
+
+    try {
+      const fetchRes = await runSafeProcess('git', ['fetch', 'origin', branch], cwd, 45000);
+      if (fetchRes.code !== 0) {
+        res.status(500).json({
+          ok: false,
+          error: fetchRes.stderr || 'git fetch failed. Check your internet connection and GitHub credentials.',
+          steps,
+        });
+        return;
+      }
+      steps.push(`Fetched latest commits from origin/${branch}`);
+
+      const beforeSha = localGit.commitSha;
+      const pullRes = await runSafeProcess('git', ['pull', '--ff-only', 'origin', branch], cwd, 60000);
+      if (pullRes.code !== 0) {
+        res.status(409).json({
+          ok: false,
+          error:
+            pullRes.stderr ||
+            'Could not fast-forward pull from GitHub. Your local branch may have diverged from origin.',
+          steps,
+        });
+        return;
+      }
+
+      const afterGit = await readLocalGitInfo(cwd);
+      const updated = Boolean(afterGit.commitSha && afterGit.commitSha !== beforeSha);
+      steps.push(
+        updated
+          ? `Updated from ${beforeSha?.slice(0, 7) ?? 'prev'} to ${afterGit.shortSha}`
+          : 'Already up to date with GitHub'
+      );
+
+      if (updated && beforeSha && afterGit.commitSha) {
+        const diffRes = await runSafeProcess(
+          'git',
+          ['diff', '--name-only', beforeSha, afterGit.commitSha],
+          cwd,
+          10000
+        );
+        const changedFiles = diffRes.stdout.split('\n').map((s) => s.trim());
+        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
+        if (changedFiles.includes('package.json') || changedFiles.includes('package-lock.json')) {
+          const installRes = await runSafeProcess(
+            npmCmd,
+            ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+            cwd,
+            180000
+          );
+          if (installRes.code !== 0) {
+            res.status(500).json({
+              ok: false,
+              error: installRes.stderr || 'Updated code from GitHub, but npm install failed.',
+              steps,
+            });
+            return;
+          }
+          steps.push('Installed updated dependencies');
+        }
+
+        if (process.env.NODE_ENV === 'production') {
+          const buildRes = await runSafeProcess(npmCmd, ['run', 'build'], cwd, 180000);
+          if (buildRes.code !== 0) {
+            res.status(500).json({
+              ok: false,
+              error: buildRes.stderr || 'Pulled latest code, but production build failed.',
+              steps,
+            });
+            return;
+          }
+          steps.push('Rebuilt production bundle');
+        }
+      }
+
+      res.json({
+        ok: true,
+        updated,
+        version: readAppPackageVersion(),
+        previousSha: beforeSha,
+        currentSha: afterGit.commitSha,
+        shortSha: afterGit.shortSha,
+        commitMessage: afterGit.commitMessage,
+        steps,
+        requiresRestart: updated && process.env.NODE_ENV === 'production',
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unexpected error while updating from GitHub.',
+        steps,
+      });
+    }
   });
 
   // Stream raw uploaded video file to disk & transcode to universal browser-ready H.264 MP4

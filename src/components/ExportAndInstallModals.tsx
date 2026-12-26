@@ -295,8 +295,12 @@ interface DesktopInstallModalProps {
   canNativePrompt: boolean;
   isInstalled: boolean;
   isIOS: boolean;
+  defaultStudioUrl?: string;
+  defaultGithubRepo?: string;
+  defaultGithubBranch?: string;
   onClose: () => void;
   onTriggerNativeInstall: () => Promise<boolean>;
+  onOpenUpdater?: () => void;
 }
 
 export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
@@ -304,13 +308,18 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
   canNativePrompt,
   isInstalled,
   isIOS,
+  defaultStudioUrl = '',
+  defaultGithubRepo = '',
+  defaultGithubBranch = 'main',
   onClose,
   onTriggerNativeInstall,
+  onOpenUpdater,
 }) => {
   const [downloadingKit, setDownloadingKit] = useState(false);
   const [kitDone, setKitDone] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [customPublishedUrl, setCustomPublishedUrl] = useState('');
+  const [customPublishedUrl, setCustomPublishedUrl] = useState(defaultStudioUrl);
+  const [customGithubRepo, setCustomGithubRepo] = useState(defaultGithubRepo);
 
   if (!open) return null;
 
@@ -341,8 +350,14 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
     try {
       const targetOrigin = customPublishedUrl.trim().startsWith('http')
         ? customPublishedUrl.trim().replace(/\/+$/, '')
+        : isPrivateDevPreview
+        ? 'http://localhost:3000'
         : window.location.origin;
-      await downloadWindowsDesktopBuilderKit(targetOrigin);
+      await downloadWindowsDesktopBuilderKit({
+        appOrigin: targetOrigin,
+        githubRepo: customGithubRepo.trim() || defaultGithubRepo,
+        githubBranch: defaultGithubBranch || 'main',
+      });
       setKitDone(true);
     } finally {
       setDownloadingKit(false);
@@ -351,7 +366,7 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-xl rounded-lg border border-white/12 bg-[#181B20] shadow-2xl">
+      <div className="w-full max-w-xl rounded-lg border border-white/12 bg-[#181B20] shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Laptop className="h-4 w-4 text-[#2563EB]" />
@@ -362,16 +377,16 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="max-h-[78vh] overflow-y-auto p-5 space-y-4">
           {/* Option 1: Direct Standalone Desktop App Install */}
           <div className="rounded-md border border-[#2563EB]/40 bg-[#14171D] p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  1. Instant Standalone Desktop App (No Download Needed)
+                  1. Instant Standalone Desktop App (Syncs with Studio)
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  Installs VeloStudio Pro onto Windows 10/11 or macOS directly from Chrome or Edge with a Desktop icon, Start Menu shortcut, frameless studio window, and offline caching.
+                  Installs VeloStudio Pro onto Windows 10/11 or macOS directly from Chrome or Edge with a Desktop icon, frameless studio window, offline caching, and 1-click Studio updates via the top-bar <strong className="text-slate-200">Updates</strong> button.
                 </p>
               </div>
               <MonitorDown className="h-5 w-5 shrink-0 text-[#3B82F6]" />
@@ -405,20 +420,20 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
                 </div>
                 <div className="text-slate-200 space-y-1">
                   <div>
-                    1. This private workspace preview URL is sandboxed and returns <strong>403</strong> if opened directly in a separate tab.
+                    1. Publish/deploy VeloStudio Pro from your AI Studio toolbar to get your own live app URL.
                   </div>
                   <div>
-                    2. Publish/deploy VeloStudio Pro from your workspace toolbar to get your own live app URL.
+                    2. Open your published URL in Chrome or Edge, then click <strong>Install Desktop App → Install VeloStudio Pro Now</strong>.
                   </div>
                   <div>
-                    3. Open your published URL in Chrome or Edge, then click <strong>Install Desktop App → Install VeloStudio Pro Now</strong> (or the Install icon in the address bar).
+                    3. Anytime you publish changes in AI Studio later, click <strong>Updates → Sync &amp; Update from Studio</strong> inside your installed app.
                   </div>
                 </div>
               </div>
             ) : isInIframe ? (
               <div className="space-y-2.5">
                 <div className="rounded border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
-                  Chrome and Edge block 1-click app installation inside an embedded frame. Open VeloStudio Pro in its own browser tab first—then click <strong>Install Desktop App</strong> to install immediately without downloading any file.
+                  Chrome and Edge block 1-click app installation inside an embedded frame. Open VeloStudio Pro in its own browser tab first—then click <strong>Install Desktop App</strong>.
                 </div>
                 <div className="flex items-center gap-2">
                   <a
@@ -458,45 +473,58 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
                   1. Click the <strong>Install VeloStudio Pro</strong> icon on the right side of your browser address bar.
                 </div>
                 <div>
-                  2. Or open the browser menu (<strong>⋮</strong> or <strong>⋯</strong>) → <strong>Cast, save, and share</strong> / <strong>Apps</strong> → <strong>Install VeloStudio Pro</strong>.
+                  2. Or open the browser menu (<strong>⋮</strong> or <strong>⋯</strong>) → <strong>Apps</strong> → <strong>Install VeloStudio Pro</strong>.
                 </div>
               </div>
             )}
           </div>
 
-          {/* Option 2: Download Native Windows Setup.exe Builder Kit */}
+          {/* Option 2: Zero-Admin 1-Click Desktop Installer (GitHub or Studio) */}
           <div className="rounded-md border border-white/10 bg-[#14171D] p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  2. Local Windows Setup.exe Installer Kit (.zip)
+                  2. Permanent 1-Click Computer Installer (v3 — Zero Admin Needed)
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  Prefer a traditional standalone <code className="text-slate-200">VeloStudioPro-Setup.exe</code> file? Download the Electron desktop wrapper with a double-clickable <code className="text-slate-200">Build-VeloStudioPro-Setup.bat</code> script—builds directly on your Windows PC.
+                  Unzip anywhere and double-click <code className="text-slate-200">1-Click-Install-VeloStudioPro.bat</code>. Powered by native Windows PowerShell (no batch quirks), installs cleanly into your user AppData folder, creates Desktop &amp; Start Menu shortcuts, auto-starts the local server before opening a frameless app window, and connects to GitHub or your Published Studio URL for 1-click updates.
                 </p>
               </div>
               <Package className="h-5 w-5 shrink-0 text-[#F59E0B]" />
             </div>
 
-            {isPrivateDevPreview && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <div className="space-y-1">
                 <label className="text-[11px] font-medium text-slate-300">
-                  Published App URL (paste after publishing so the .exe connects without 403)
+                  GitHub Repository (for local install &amp; updates)
+                </label>
+                <input
+                  type="text"
+                  value={customGithubRepo}
+                  onChange={(e) => setCustomGithubRepo(e.target.value)}
+                  placeholder="your-username/velostudio-pro"
+                  className="w-full rounded border border-white/15 bg-[#111317] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#F59E0B] focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-300">
+                  Published Studio URL (optional for Cloud Desktop mode)
                 </label>
                 <input
                   type="url"
                   value={customPublishedUrl}
                   onChange={(e) => setCustomPublishedUrl(e.target.value)}
-                  placeholder="https://your-published-velostudio-url.run.app"
-                  className="w-full rounded border border-white/15 bg-[#111317] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#F59E0B] focus:outline-none"
+                  placeholder="https://your-published-app.run.app"
+                  className="w-full rounded border border-white/15 bg-[#111317] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#F59E0B] focus:outline-none"
                 />
               </div>
-            )}
+            </div>
 
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                <HardDrive className="h-3.5 w-3.5" />
-                Includes Electron runtime config, NSIS Start Menu/Desktop setup &amp; .bat builder
+                <HardDrive className="h-3.5 w-3.5 shrink-0" />
+                PowerShell-backed · Auto Desktop shortcut · Windows &amp; macOS/Linux
               </div>
               <button
                 onClick={handleDownloadExeKit}
@@ -508,13 +536,27 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
                 ) : (
                   <Download className="h-3.5 w-3.5 text-[#F59E0B]" />
                 )}
-                {kitDone ? 'Downloaded Kit (.zip)' : 'Download .EXE Builder Kit'}
+                {kitDone ? 'Downloaded Installer (v3)' : 'Download 1-Click Installer (v3)'}
               </button>
             </div>
           </div>
         </div>
 
-        <div className="flex justify-end border-t border-white/[0.08] px-5 py-3">
+        <div className="flex items-center justify-between border-t border-white/[0.08] px-5 py-3">
+          {onOpenUpdater ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenUpdater();
+              }}
+              className="text-xs font-medium text-[#93C5FD] hover:text-white transition-colors"
+            >
+              Configure GitHub / Studio Updates →
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             onClick={onClose}
             className="rounded-md border border-white/10 px-4 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5"
