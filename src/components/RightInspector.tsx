@@ -7,6 +7,8 @@ import {
   EyeOff,
   Film,
   Flag,
+  Image as ImageIcon,
+  Layers,
   MapPin,
   Plus,
   RotateCcw,
@@ -33,10 +35,13 @@ import type {
   AudioConfig,
   ColorLook,
   CustomHudStyleDefinition,
+  ExtraAudioClip,
+  GraphicOverlayItem,
   HudConfig,
   HudFadeRange,
   MostValuableRiderConfig,
   OutroCardConfig,
+  OverlayVideoClip,
   RiderTracker,
   RideTelemetry,
   SegmentZone,
@@ -52,9 +57,12 @@ import type {
 
 export type SelectionTarget =
   | { kind: 'clip'; id: string }
+  | { kind: 'overlayVideo'; id: string }
   | { kind: 'transition'; id: string }
   | { kind: 'tracker'; id: string }
   | { kind: 'text'; id: string }
+  | { kind: 'graphic'; id: string }
+  | { kind: 'extraAudio'; id: string }
   | { kind: 'widget'; id: WidgetKey }
   | { kind: 'mvr' }
   | { kind: 'outro' }
@@ -77,6 +85,12 @@ interface RightInspectorProps {
   onDeleteTracker: (trackerId: string) => void;
   onUpdateText: (textId: string, patch: Partial<TextOverlay>) => void;
   onDeleteText: (textId: string) => void;
+  onUpdateGraphic: (graphicId: string, patch: Partial<GraphicOverlayItem>) => void;
+  onDeleteGraphic: (graphicId: string) => void;
+  onUpdateOverlayVideo: (overlayId: string, patch: Partial<OverlayVideoClip>) => void;
+  onDeleteOverlayVideo: (overlayId: string) => void;
+  onUpdateExtraAudio: (audioId: string, patch: Partial<ExtraAudioClip>) => void;
+  onDeleteExtraAudio: (audioId: string) => void;
   onUpdateHud: (patch: Partial<HudConfig>) => void;
   onResetWidgets: () => void;
   onUpdateMvrCard: (patch: Partial<MostValuableRiderConfig>) => void;
@@ -151,6 +165,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onDeleteTracker,
   onUpdateText,
   onDeleteText,
+  onUpdateGraphic,
+  onDeleteGraphic,
+  onUpdateOverlayVideo,
+  onDeleteOverlayVideo,
+  onUpdateExtraAudio,
+  onDeleteExtraAudio,
   onUpdateHud,
   onResetWidgets,
   onUpdateMvrCard,
@@ -198,6 +218,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const selectedText =
     selection?.kind === 'text'
       ? project.textOverlays.find((t) => t.id === selection.id) ?? null
+      : null;
+  const selectedGraphic =
+    selection?.kind === 'graphic'
+      ? (project.graphicOverlays ?? []).find((g) => g.id === selection.id) ?? null
+      : null;
+  const selectedOverlayVideo =
+    selection?.kind === 'overlayVideo'
+      ? (project.overlayVideoClips ?? []).find((ov) => ov.id === selection.id) ?? null
+      : null;
+  const selectedExtraAudio =
+    selection?.kind === 'extraAudio'
+      ? (project.extraAudioClips ?? []).find((ea) => ea.id === selection.id) ?? null
       : null;
   const selectedWidgetKey = selection?.kind === 'widget' ? selection.id : null;
   const isMvrSelected = selection?.kind === 'mvr';
@@ -294,6 +326,24 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               Text Overlay
             </>
           )}
+          {selectedGraphic && (
+            <>
+              <ImageIcon className="h-3.5 w-3.5 text-pink-400" />
+              Graphic Layer
+            </>
+          )}
+          {selectedOverlayVideo && (
+            <>
+              <Layers className="h-3.5 w-3.5 text-[#38BDF8]" />
+              Overlay Video Layer
+            </>
+          )}
+          {selectedExtraAudio && (
+            <>
+              <Volume2 className="h-3.5 w-3.5 text-teal-400" />
+              Stacked Audio Layer
+            </>
+          )}
           {isMvrSelected && (
             <>
               <Trophy className="h-3.5 w-3.5 text-[#F59E0B]" />
@@ -310,6 +360,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             !selectedTransitionClip &&
             !selectedTracker &&
             !selectedText &&
+            !selectedGraphic &&
+            !selectedOverlayVideo &&
+            !selectedExtraAudio &&
             !isMvrSelected &&
             !isOutroSelected && (
               <>
@@ -1464,11 +1517,480 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
         )}
 
+        {/* ============== STACKED GRAPHIC IMAGE INSPECTOR ============== */}
+        {selectedGraphic && (
+          <div className="space-y-4">
+            <div className="rounded-md border border-white/[0.08] bg-[#13161C] p-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-white">
+                  {selectedGraphic.name}
+                </div>
+                <div className="font-mono-tabular text-[10px] text-slate-400">
+                  Layer #{selectedGraphic.lane + 1} · {selectedGraphic.startTimeSec.toFixed(1)}s –{' '}
+                  {selectedGraphic.endTimeSec.toFixed(1)}s
+                </div>
+              </div>
+              <button
+                onClick={() => onDeleteGraphic(selectedGraphic.id)}
+                className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
+                title="Remove graphic layer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">Start (s)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={selectedGraphic.startTimeSec}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, {
+                      startTimeSec: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">End (s)</label>
+                <input
+                  type="number"
+                  min={selectedGraphic.startTimeSec + 0.5}
+                  step={0.5}
+                  value={selectedGraphic.endTimeSec}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, {
+                      endTimeSec: Math.max(
+                        selectedGraphic.startTimeSec + 0.5,
+                        Number(e.target.value) || selectedGraphic.endTimeSec
+                      ),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Size (Width %)</span>
+                  <span className="font-mono-tabular text-slate-200">{selectedGraphic.widthPct}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={6}
+                  max={100}
+                  value={selectedGraphic.widthPct}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, { widthPct: Number(e.target.value) })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Horizontal X</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(selectedGraphic.x * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(selectedGraphic.x * 100)}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, { x: Number(e.target.value) / 100 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Vertical Y</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(selectedGraphic.y * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(selectedGraphic.y * 100)}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, { y: Number(e.target.value) / 100 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Opacity</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(selectedGraphic.opacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  value={Math.round(selectedGraphic.opacity * 100)}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, { opacity: Number(e.target.value) / 100 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Corner Radius</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {selectedGraphic.borderRadius}px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={48}
+                  value={selectedGraphic.borderRadius}
+                  onChange={(e) =>
+                    onUpdateGraphic(selectedGraphic.id, { borderRadius: Number(e.target.value) })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ============== STACKED OVERLAY VIDEO LAYER INSPECTOR ============== */}
+        {selectedOverlayVideo && (
+          <div className="space-y-4">
+            <div className="rounded-md border border-white/[0.08] bg-[#13161C] p-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-white">
+                  {selectedOverlayVideo.name}
+                </div>
+                <div className="font-mono-tabular text-[10px] text-slate-400">
+                  Video Layer #{selectedOverlayVideo.lane + 1} ·{' '}
+                  {selectedOverlayVideo.startTimeSec.toFixed(1)}s –{' '}
+                  {selectedOverlayVideo.endTimeSec.toFixed(1)}s
+                </div>
+              </div>
+              <button
+                onClick={() => onDeleteOverlayVideo(selectedOverlayVideo.id)}
+                className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
+                title="Remove stacked video layer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Quick Placement Presets */}
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-medium text-slate-400">Quick Layout</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { label: 'Full Screen Cutaway', x: 0.5, y: 0.5, widthPct: 100, borderRadius: 0 },
+                    { label: 'Top-Right PiP', x: 0.82, y: 0.22, widthPct: 28, borderRadius: 10 },
+                    { label: 'Bottom-Right PiP', x: 0.82, y: 0.72, widthPct: 28, borderRadius: 10 },
+                    { label: 'Top-Left PiP', x: 0.18, y: 0.22, widthPct: 28, borderRadius: 10 },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.label}
+                    onClick={() =>
+                      onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                        x: preset.x,
+                        y: preset.y,
+                        widthPct: preset.widthPct,
+                        borderRadius: preset.borderRadius,
+                      })
+                    }
+                    className="rounded border border-white/10 bg-[#1B2028] px-2 py-1.5 text-[10px] font-medium text-slate-200 hover:border-[#38BDF8]/60 hover:text-white"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">Start (s)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={selectedOverlayVideo.startTimeSec}
+                  onChange={(e) =>
+                    onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                      startTimeSec: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">End (s)</label>
+                <input
+                  type="number"
+                  min={selectedOverlayVideo.startTimeSec + 0.5}
+                  step={0.5}
+                  value={selectedOverlayVideo.endTimeSec}
+                  onChange={(e) =>
+                    onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                      endTimeSec: Math.max(
+                        selectedOverlayVideo.startTimeSec + 0.5,
+                        Number(e.target.value) || selectedOverlayVideo.endTimeSec
+                      ),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Scale (Width %)</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {selectedOverlayVideo.widthPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={15}
+                  max={100}
+                  value={selectedOverlayVideo.widthPct}
+                  onChange={(e) =>
+                    onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                      widthPct: Number(e.target.value),
+                    })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Position X / Y</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(selectedOverlayVideo.x * 100)}% ·{' '}
+                    {Math.round(selectedOverlayVideo.y * 100)}%
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="range"
+                    min={5}
+                    max={95}
+                    value={Math.round(selectedOverlayVideo.x * 100)}
+                    onChange={(e) =>
+                      onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                        x: Number(e.target.value) / 100,
+                      })
+                    }
+                    className="studio-slider w-full"
+                  />
+                  <input
+                    type="range"
+                    min={5}
+                    max={95}
+                    value={Math.round(selectedOverlayVideo.y * 100)}
+                    onChange={(e) =>
+                      onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                        y: Number(e.target.value) / 100,
+                      })
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Opacity</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {Math.round(selectedOverlayVideo.opacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  value={Math.round(selectedOverlayVideo.opacity * 100)}
+                  onChange={(e) =>
+                    onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                      opacity: Number(e.target.value) / 100,
+                    })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-slate-400">Clip Audio Volume</span>
+                  <span className="font-mono-tabular text-slate-200">
+                    {selectedOverlayVideo.muted
+                      ? 'Muted'
+                      : `${Math.round(selectedOverlayVideo.volume * 100)}%`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(selectedOverlayVideo.volume * 100)}
+                  onChange={(e) =>
+                    onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                      volume: Number(e.target.value) / 100,
+                      muted: Number(e.target.value) === 0,
+                    })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={selectedOverlayVideo.mirrorHorizontal}
+                    onChange={(e) =>
+                      onUpdateOverlayVideo(selectedOverlayVideo.id, {
+                        mirrorHorizontal: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 accent-[#2563EB]"
+                  />
+                  Mirror Flip
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={selectedOverlayVideo.muted}
+                    onChange={(e) =>
+                      onUpdateOverlayVideo(selectedOverlayVideo.id, { muted: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 accent-[#2563EB]"
+                  />
+                  Mute Audio
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ============== STACKED EXTRA AUDIO LAYER INSPECTOR ============== */}
+        {selectedExtraAudio && (
+          <div className="space-y-4">
+            <div className="rounded-md border border-white/[0.08] bg-[#13161C] p-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-white">
+                  {selectedExtraAudio.name}
+                </div>
+                <div className="font-mono-tabular text-[10px] text-slate-400">
+                  Audio Layer #{selectedExtraAudio.lane + 1} ·{' '}
+                  {selectedExtraAudio.startTimeSec.toFixed(1)}s –{' '}
+                  {selectedExtraAudio.endTimeSec.toFixed(1)}s
+                </div>
+              </div>
+              <button
+                onClick={() => onDeleteExtraAudio(selectedExtraAudio.id)}
+                className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
+                title="Remove audio layer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">Start (s)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={selectedExtraAudio.startTimeSec}
+                  onChange={(e) =>
+                    onUpdateExtraAudio(selectedExtraAudio.id, {
+                      startTimeSec: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">End (s)</label>
+                <input
+                  type="number"
+                  min={selectedExtraAudio.startTimeSec + 0.5}
+                  step={0.5}
+                  value={selectedExtraAudio.endTimeSec}
+                  onChange={(e) =>
+                    onUpdateExtraAudio(selectedExtraAudio.id, {
+                      endTimeSec: Math.max(
+                        selectedExtraAudio.startTimeSec + 0.5,
+                        Number(e.target.value) || selectedExtraAudio.endTimeSec
+                      ),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1 flex justify-between text-[11px]">
+                <span className="text-slate-400">Layer Volume</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {selectedExtraAudio.muted
+                    ? 'Muted'
+                    : `${Math.round(selectedExtraAudio.volume * 100)}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(selectedExtraAudio.volume * 100)}
+                onChange={(e) =>
+                  onUpdateExtraAudio(selectedExtraAudio.id, {
+                    volume: Number(e.target.value) / 100,
+                    muted: Number(e.target.value) === 0,
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={selectedExtraAudio.muted}
+                onChange={(e) =>
+                  onUpdateExtraAudio(selectedExtraAudio.id, { muted: e.target.checked })
+                }
+                className="h-3.5 w-3.5 accent-[#2563EB]"
+              />
+              Mute this audio layer
+            </label>
+          </div>
+        )}
+
         {/* ============== GLOBAL HUD, WIDGETS, SYNC & AUDIO INSPECTOR ============== */}
         {!selectedClip &&
           !selectedTransitionClip &&
           !selectedTracker &&
           !selectedText &&
+          !selectedGraphic &&
+          !selectedOverlayVideo &&
+          !selectedExtraAudio &&
           !isMvrSelected &&
           !isOutroSelected && (
           <div className="space-y-5">

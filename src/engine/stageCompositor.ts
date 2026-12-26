@@ -730,3 +730,161 @@ export function renderRearCamPip({
   ctx.restore();
 }
 
+export interface RenderOverlayVideosParams {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  timelineSec: number;
+  overlayVideos?: import('../types/studio').OverlayVideoClip[];
+  videoElements: Map<string, HTMLVideoElement>;
+  v1Visible: boolean;
+  chromaKeyMode?: boolean;
+  transparentMode?: boolean;
+}
+
+/**
+ * Composites stacked overlay / PiP video layers on top of V1 in lane stack order.
+ */
+export function renderOverlayVideos({
+  ctx,
+  width,
+  height,
+  timelineSec,
+  overlayVideos,
+  videoElements,
+  v1Visible,
+  chromaKeyMode = false,
+  transparentMode = false,
+}: RenderOverlayVideosParams) {
+  if (!v1Visible || chromaKeyMode || transparentMode || !overlayVideos || overlayVideos.length === 0) {
+    return;
+  }
+
+  const u = Math.min(width, height) / 720;
+  const active = overlayVideos
+    .filter((ov) => timelineSec >= ov.startTimeSec && timelineSec <= ov.endTimeSec)
+    .sort((a, b) => a.lane - b.lane);
+
+  for (const ov of active) {
+    const vid = videoElements.get(ov.id);
+    const drawW = Math.round(width * Math.max(0.12, Math.min(1, ov.widthPct / 100)));
+    const aspect =
+      vid && vid.videoWidth > 0 && vid.videoHeight > 0 ? vid.videoHeight / vid.videoWidth : 9 / 16;
+    const drawH = Math.round(
+      ov.widthPct >= 99 ? height : Math.min(height, drawW * aspect)
+    );
+    const x = Math.round(ov.x * width - drawW / 2);
+    const y = Math.round(ov.y * height - drawH / 2);
+    const rad = Math.round((ov.borderRadius ?? 8) * u);
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.05, Math.min(1, ov.opacity ?? 1));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    if (ov.widthPct < 98) {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.55)';
+      ctx.shadowBlur = 16 * u;
+      ctx.shadowOffsetY = 5 * u;
+      ctx.beginPath();
+      ctx.roundRect(x, y, drawW, drawH, rad);
+      ctx.fillStyle = '#0D1016';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.beginPath();
+    if (rad > 0 && ov.widthPct < 99) {
+      ctx.roundRect(x, y, drawW, drawH, rad);
+    } else {
+      ctx.rect(x, y, drawW, drawH);
+    }
+    ctx.clip();
+
+    if (ov.mirrorHorizontal) {
+      ctx.translate(x + drawW, y);
+      ctx.scale(-1, 1);
+    } else {
+      ctx.translate(x, y);
+    }
+
+    if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+      drawCoverSource(ctx, vid, vid.videoWidth, vid.videoHeight, drawW, drawH, 1.0, 0, 0);
+    } else {
+      ctx.fillStyle = '#141923';
+      ctx.fillRect(0, 0, drawW, drawH);
+      ctx.fillStyle = 'rgba(226,232,240,0.85)';
+      ctx.font = `600 ${Math.round(11 * u)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(ov.name, drawW / 2, drawH / 2);
+    }
+    ctx.restore();
+
+    if (ov.widthPct < 98) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0.05, Math.min(1, ov.opacity ?? 1));
+      ctx.beginPath();
+      ctx.roundRect(x, y, drawW, drawH, rad);
+      ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+      ctx.lineWidth = Math.max(1.2, 1.3 * u);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+export interface RenderGraphicOverlaysParams {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  timelineSec: number;
+  graphics?: import('../types/studio').GraphicOverlayItem[];
+  v3Visible: boolean;
+  onAssetLoad?: () => void;
+}
+
+/**
+ * Composites stacked image/logo graphic overlays on Track V3 in lane stack order.
+ */
+export function renderGraphicOverlays({
+  ctx,
+  width,
+  height,
+  timelineSec,
+  graphics,
+  v3Visible,
+  onAssetLoad,
+}: RenderGraphicOverlaysParams) {
+  if (!v3Visible || !graphics || graphics.length === 0) return;
+
+  const u = Math.min(width, height) / 720;
+  const active = graphics
+    .filter((g) => timelineSec >= g.startTimeSec && timelineSec <= g.endTimeSec)
+    .sort((a, b) => a.lane - b.lane);
+
+  for (const g of active) {
+    const img = getDemoImage(g.imageUrl, onAssetLoad);
+    if (!img) continue;
+    const drawW = Math.round(width * Math.max(0.05, Math.min(1, g.widthPct / 100)));
+    const drawH = Math.round((drawW * img.naturalHeight) / Math.max(1, img.naturalWidth));
+    const x = Math.round(g.x * width - drawW / 2);
+    const y = Math.round(g.y * height - drawH / 2);
+    const rad = Math.round((g.borderRadius ?? 0) * u);
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.05, Math.min(1, g.opacity ?? 1));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (rad > 0) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, drawW, drawH, rad);
+      ctx.clip();
+    }
+    ctx.drawImage(img, x, y, drawW, drawH);
+    ctx.restore();
+  }
+}
+
+

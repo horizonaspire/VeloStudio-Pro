@@ -25,7 +25,12 @@ import {
   type StageHitBox,
 } from '../engine/hudRenderer';
 import { setMapTileUpdateListener } from '../engine/mapRenderer';
-import { renderRearCamPip, renderVideoTrack } from '../engine/stageCompositor';
+import {
+  renderGraphicOverlays,
+  renderOverlayVideos,
+  renderRearCamPip,
+  renderVideoTrack,
+} from '../engine/stageCompositor';
 import { evaluateTelemetryAtTimelineTime } from '../engine/telemetryParser';
 import type {
   AspectRatio,
@@ -303,6 +308,16 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       renderOutroCard(ctx, w, h, ride, project.hud, outroProg, project.outroCard);
       hitBoxesRef.current = [];
     } else {
+      renderOverlayVideos({
+        ctx,
+        width: w,
+        height: h,
+        timelineSec: rideTimelineSec,
+        overlayVideos: project.overlayVideoClips,
+        videoElements: videoElementsRef.current,
+        v1Visible: project.trackMeta.v1Visible,
+        chromaKeyMode: chromaPreview,
+      });
       renderRearCamPip({
         ctx,
         width: w,
@@ -340,6 +355,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         v3Visible: project.trackMeta.v3Visible,
         selectedItem: stageSelection,
         isExporting: false,
+      });
+      renderGraphicOverlays({
+        ctx,
+        width: w,
+        height: h,
+        timelineSec: rideTimelineSec,
+        graphics: project.graphicOverlays,
+        v3Visible: project.trackMeta.v3Visible,
+        onAssetLoad: () => setTileTick((t) => t + 1),
       });
     }
   }, [

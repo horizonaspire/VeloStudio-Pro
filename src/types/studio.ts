@@ -221,6 +221,51 @@ export interface TextOverlay {
   fadeOutSec: number;
 }
 
+export interface GraphicOverlayItem {
+  id: string;
+  name: string;
+  imageUrl: string;
+  startTimeSec: number;
+  endTimeSec: number;
+  x: number; // normalized 0..1 (center)
+  y: number; // normalized 0..1 (center)
+  widthPct: number; // 6..100 (% of stage width)
+  opacity: number; // 0.1..1
+  borderRadius: number; // px at 720p
+  lane: number; // 0, 1, 2... for visual stacking
+}
+
+export interface OverlayVideoClip {
+  id: string;
+  name: string;
+  videoUrl: string;
+  startTimeSec: number; // Timeline ride-phase seconds
+  endTimeSec: number;
+  sourceDurationSec: number;
+  trimStartSec: number;
+  x: number; // normalized 0..1 (center)
+  y: number; // normalized 0..1 (center)
+  widthPct: number; // 15..100 (% of stage width)
+  opacity: number; // 0.1..1
+  volume: number; // 0..1
+  muted: boolean;
+  mirrorHorizontal: boolean;
+  borderRadius: number; // px at 720p
+  lane: number; // 0, 1, 2... for stacking multiple videos on top of each other
+}
+
+export interface ExtraAudioClip {
+  id: string;
+  name: string;
+  audioUrl: string;
+  startTimeSec: number; // Full timeline seconds (from 0)
+  endTimeSec: number;
+  sourceDurationSec: number;
+  volume: number; // 0..1
+  muted: boolean;
+  lane: number; // 0, 1, 2... for stacking multiple audio files
+}
+
 export interface AudioConfig {
   a1Muted: boolean;
   a1Solo: boolean;
@@ -458,8 +503,11 @@ export interface StudioProject {
   sponsorPopups?: SponsorPopup[];
   beatSync?: BeatSyncConfig;
   clips: VideoClip[];
+  overlayVideoClips?: OverlayVideoClip[];
   riderTrackers: RiderTracker[];
   textOverlays: TextOverlay[];
+  graphicOverlays?: GraphicOverlayItem[];
+  extraAudioClips?: ExtraAudioClip[];
   audio: AudioConfig;
   trackMeta: TrackMeta;
   hud: HudConfig;

@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
+  Camera,
   ChevronLeft,
   ChevronRight,
   ClipboardPaste,
@@ -8,15 +9,22 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Film,
+  Flag,
+  Image as ImageIcon,
+  Layers,
   Link2,
   Lock,
   Magnet,
   Maximize2,
   MousePointer2,
+  Music,
   Pencil,
+  Plus,
   Scissors,
   Type,
   Unlock,
+  Users,
   Wand2,
   Wind,
   ZoomIn,
@@ -52,6 +60,19 @@ interface PremiereTimelineProps {
   onReorderClips: (fromIndex: number, toIndex: number) => void;
   onTrimTracker: (trackerId: string, startTimeSec: number, endTimeSec: number) => void;
   onTrimText: (textId: string, startTimeSec: number, endTimeSec: number) => void;
+  onTrimGraphic: (graphicId: string, startTimeSec: number, endTimeSec: number) => void;
+  onTrimOverlayVideo: (overlayId: string, startTimeSec: number, endTimeSec: number) => void;
+  onTrimExtraAudio: (audioId: string, startTimeSec: number, endTimeSec: number) => void;
+  onQuickAddText: () => void;
+  onAddGraphicFiles: (files: FileList | File[]) => void;
+  onQuickAddTracker: () => void;
+  onImportVideoFiles: (files: FileList | File[]) => void;
+  onAddOverlayVideoFiles: (files: FileList | File[]) => void;
+  onImportRearCamFile: (file: File) => void;
+  onImportMusicFile: (file: File) => void;
+  onAddExtraAudioFiles: (files: FileList | File[]) => void;
+  onImportGhostFitFile: (file: File) => void;
+  onAddGroupFitFiles: (files: FileList | File[]) => void;
   onApplyTransition: (
     clipId: string,
     transition: TransitionType,
@@ -109,6 +130,19 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
   onReorderClips,
   onTrimTracker,
   onTrimText,
+  onTrimGraphic,
+  onTrimOverlayVideo,
+  onTrimExtraAudio,
+  onQuickAddText,
+  onAddGraphicFiles,
+  onQuickAddTracker,
+  onImportVideoFiles,
+  onAddOverlayVideoFiles,
+  onImportRearCamFile,
+  onImportMusicFile,
+  onAddExtraAudioFiles,
+  onImportGhostFitFile,
+  onAddGroupFitFiles,
   onApplyTransition,
   onResizeTransition,
   onUpdateTrackMeta,
@@ -120,6 +154,16 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
   onCopyClip,
   onPasteClip,
 }) => {
+  const [openAddMenu, setOpenAddMenu] = useState<'graphics' | 'video' | 'audio' | 'telemetry' | null>(null);
+  const graphicFilesRef = useRef<HTMLInputElement>(null);
+  const mainVideoFilesRef = useRef<HTMLInputElement>(null);
+  const overlayVideoFilesRef = useRef<HTMLInputElement>(null);
+  const rearCamFileRef = useRef<HTMLInputElement>(null);
+  const musicFileRef = useRef<HTMLInputElement>(null);
+  const extraAudioFilesRef = useRef<HTMLInputElement>(null);
+  const ghostFitFileRef = useRef<HTMLInputElement>(null);
+  const groupFitFilesRef = useRef<HTMLInputElement>(null);
+  const headersScrollRef = useRef<HTMLDivElement>(null);
   const [editingSeqName, setEditingSeqName] = useState(false);
   const [seqNameDraft, setSeqNameDraft] = useState(project.name);
   // Logarithmic zoom: slider 0..100 maps smoothly from 0.05 px/s (~0px overview) to 360 px/s (frame-level!)
@@ -330,10 +374,10 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     window.addEventListener('mouseup', onUp);
   };
 
-  // Edge-trim helper for V2 trackers & V3 text overlays
+  // Edge-trim helper for V3 graphics/text, V2 trackers, stacked overlay videos & extra audio layers
   const startItemTrim = (
     e: React.MouseEvent,
-    kind: 'tracker' | 'text',
+    kind: 'tracker' | 'text' | 'graphic' | 'overlayVideo' | 'extraAudio',
     id: string,
     edge: 'left' | 'right',
     initialStart: number,
@@ -342,10 +386,12 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     e.stopPropagation();
     e.preventDefault();
     if (kind === 'tracker' && project.trackMeta.v2Locked) return;
-    if (kind === 'text' && project.trackMeta.v3Locked) return;
+    if ((kind === 'text' || kind === 'graphic') && project.trackMeta.v3Locked) return;
+    if (kind === 'overlayVideo' && project.trackMeta.v1Locked) return;
 
     const startX = e.clientX;
     const minSpan = 0.5;
+    const maxBound = kind === 'extraAudio' ? fullTimelineSec : totalDurationSec;
 
     const onMove = (ev: MouseEvent) => {
       const deltaSec = (ev.clientX - startX) / pxPerSec;
@@ -356,14 +402,16 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
       } else {
         nextEnd = Math.max(
           initialStart + minSpan,
-          Math.min(totalDurationSec, initialEnd + deltaSec)
+          Math.min(Math.max(initialEnd, maxBound), initialEnd + deltaSec)
         );
       }
-      if (kind === 'tracker') {
-        onTrimTracker(id, Number(nextStart.toFixed(2)), Number(nextEnd.toFixed(2)));
-      } else {
-        onTrimText(id, Number(nextStart.toFixed(2)), Number(nextEnd.toFixed(2)));
-      }
+      const s = Number(nextStart.toFixed(2));
+      const en = Number(nextEnd.toFixed(2));
+      if (kind === 'tracker') onTrimTracker(id, s, en);
+      else if (kind === 'text') onTrimText(id, s, en);
+      else if (kind === 'graphic') onTrimGraphic(id, s, en);
+      else if (kind === 'overlayVideo') onTrimOverlayVideo(id, s, en);
+      else onTrimExtraAudio(id, s, en);
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -372,6 +420,63 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
+
+  // Compute stacked sub-lanes cleanly so overlapping graphics, trackers, videos & audio stack visibly
+  const graphicOverlays = project.graphicOverlays ?? [];
+  const overlayVideos = project.overlayVideoClips ?? [];
+  const extraAudios = project.extraAudioClips ?? [];
+
+  const v3GraphicRows = useMemo(() => {
+    let maxLane = 0;
+    graphicOverlays.forEach((g) => {
+      if (g.lane > maxLane) maxLane = g.lane;
+    });
+    const hasText = project.textOverlays.length > 0 || (project.hud.showSponsorPopups && (project.sponsorPopups?.length ?? 0) > 0);
+    const hasGraphics = graphicOverlays.length > 0;
+    if (!hasGraphics) return 1;
+    return (hasText ? 1 : 0) + maxLane + 1;
+  }, [graphicOverlays, project.textOverlays.length, project.hud.showSponsorPopups, project.sponsorPopups]);
+
+  const trackerLaneMap = useMemo(() => {
+    const laneEnds: number[] = [];
+    const map = new Map<string, number>();
+    const sorted = [...project.riderTrackers].sort((a, b) => a.startTimeSec - b.startTimeSec);
+    for (const tr of sorted) {
+      let assigned = laneEnds.findIndex((endT) => endT <= tr.startTimeSec + 0.05);
+      if (assigned === -1) {
+        assigned = laneEnds.length;
+        laneEnds.push(tr.endTimeSec);
+      } else {
+        laneEnds[assigned] = tr.endTimeSec;
+      }
+      map.set(tr.id, assigned);
+    }
+    return { map, rowCount: Math.max(1, laneEnds.length) };
+  }, [project.riderTrackers]);
+
+  const voVideoRowCount = useMemo(() => {
+    let maxLane = -1;
+    overlayVideos.forEach((ov) => {
+      if (ov.lane > maxLane) maxLane = ov.lane;
+    });
+    const hasRear = Boolean(project.rearCam?.enabled);
+    if (maxLane < 0 && !hasRear) return 0;
+    return (maxLane >= 0 ? maxLane + 1 : 0) + (hasRear ? 1 : 0);
+  }, [overlayVideos, project.rearCam?.enabled]);
+
+  const extraAudioRowCount = useMemo(() => {
+    if (extraAudios.length === 0) return 0;
+    let maxLane = 0;
+    extraAudios.forEach((ea) => {
+      if (ea.lane > maxLane) maxLane = ea.lane;
+    });
+    return maxLane + 1;
+  }, [extraAudios]);
+
+  const v3RowHeight = v3GraphicRows === 1 ? 32 : v3GraphicRows * 24 + 6;
+  const v2RowHeight = trackerLaneMap.rowCount === 1 ? 32 : trackerLaneMap.rowCount * 24 + 6;
+  const voRowHeight = voVideoRowCount === 0 ? 0 : Math.max(30, voVideoRowCount * 24 + 6);
+  const a2RowHeight = extraAudioRowCount === 0 ? 32 : 30 + extraAudioRowCount * 24 + 4;
 
   // Precompute SVG paths for T1 Telemetry Sync Curve (Speed + Elevation)
   const telemetryPaths = useMemo(() => {
@@ -433,7 +538,102 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
   }
 
   return (
-    <section className="flex h-[292px] shrink-0 flex-col border-t border-[#2D2D32] bg-[#1D1D1F] select-none">
+    <section
+      onClick={() => {
+        if (openAddMenu) setOpenAddMenu(null);
+      }}
+      className="relative flex h-[314px] shrink-0 flex-col border-t border-[#2D2D32] bg-[#1D1D1F] select-none"
+    >
+      {/* HIDDEN MULTI-FILE INPUTS FOR STACKING LAYERS DIRECTLY FROM TIMELINE + BUTTONS */}
+      <input
+        ref={graphicFilesRef}
+        type="file"
+        accept="image/*,.png,.jpg,.jpeg,.webp,.svg"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onAddGraphicFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={mainVideoFilesRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.mts,.m2ts,.insv,.360"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onImportVideoFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={overlayVideoFilesRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.mts,.m2ts,.insv,.360"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onAddOverlayVideoFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={rearCamFileRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.mts,.m2ts,.insv,.360"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportRearCamFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={musicFileRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.m4a,.ogg"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportMusicFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={extraAudioFilesRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.m4a,.ogg"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onAddExtraAudioFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={ghostFitFileRef}
+        type="file"
+        accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportGhostFitFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={groupFitFilesRef}
+        type="file"
+        accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onAddGroupFitFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
       {/* PREMIERE PRO 2026 TOP SEQUENCE HEADER BAR */}
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-[#2D2D32] bg-[#1F1F23] px-2">
         {/* Left: Click-to-Edit Sequence Tab + Cobalt SMPTE Timecode */}
@@ -602,21 +802,27 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
           </span>
         </div>
 
-        {/* PREMIERE PRO 2026 TRACK HEADERS COLUMN */}
-        <div className="flex w-[166px] shrink-0 flex-col border-r border-[#2D2D32] bg-[#212126]">
+        {/* PREMIERE PRO 2026 TRACK HEADERS COLUMN WITH + MULTI-LAYER STACK BUTTONS */}
+        <div
+          ref={headersScrollRef}
+          className="flex w-[192px] shrink-0 flex-col overflow-y-hidden border-r border-[#2D2D32] bg-[#212126]"
+        >
           {/* Ruler Header Corner */}
-          <div className="flex h-7 items-center justify-between border-b border-[#2D2D32] bg-[#1C1C20] px-2.5 text-[10px] font-medium text-[#8C8C96]">
+          <div className="flex h-7 shrink-0 items-center justify-between border-b border-[#2D2D32] bg-[#1C1C20] px-2.5 text-[10px] font-medium text-[#8C8C96]">
             <span>Tracks</span>
             <span className="font-mono-tabular text-[9px] text-[#6E6E78]">30 fps</span>
           </div>
 
-          {/* V3 Graphics / Text */}
-          <div className="flex h-8 items-center justify-between border-b border-[#2B2B31] px-2">
-            <div className="flex items-center gap-1.5">
+          {/* V3 Graphics / Text + Stacked Image Overlays */}
+          <div
+            style={{ height: `${v3RowHeight}px` }}
+            className="relative flex shrink-0 items-center justify-between border-b border-[#2B2B31] px-2"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('V3')}
                 title="Target Track V3"
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
                   targetedTracks.V3
                     ? 'bg-[#2680EB] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6] hover:text-white'
@@ -624,9 +830,19 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 V3
               </button>
-              <span className="text-[11px] text-[#C5C5CE]">Graphics</span>
+              <span className="truncate text-[11px] text-[#C5C5CE]">Graphics</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenAddMenu((m) => (m === 'graphics' ? null : 'graphics'));
+                }}
+                title="Add text or stack graphic image/logo files on V3"
+                className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-[#A94B75]/35 text-pink-200 hover:bg-[#A94B75] hover:text-white transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
               <button
                 onClick={() => onUpdateTrackMeta({ v3Locked: !project.trackMeta.v3Locked })}
                 className="p-0.5 text-[#7A7A85] hover:text-white"
@@ -650,15 +866,45 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 )}
               </button>
             </div>
+            {openAddMenu === 'graphics' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-2 top-full z-50 mt-0.5 w-48 rounded-md border border-white/15 bg-[#181B20] p-1 shadow-xl text-[11px]"
+              >
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    onQuickAddText();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <Type className="h-3.5 w-3.5 text-pink-300" />
+                  Add Text Graphic
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    graphicFilesRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-pink-300" />
+                  Stack Image / Logo File(s)
+                </button>
+              </div>
+            )}
           </div>
 
           {/* V2 Rider Trackers */}
-          <div className="flex h-8 items-center justify-between border-b border-[#2B2B31] px-2">
-            <div className="flex items-center gap-1.5">
+          <div
+            style={{ height: `${v2RowHeight}px` }}
+            className="flex shrink-0 items-center justify-between border-b border-[#2B2B31] px-2"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('V2')}
                 title="Target Track V2"
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
                   targetedTracks.V2
                     ? 'bg-[#2680EB] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6] hover:text-white'
@@ -666,9 +912,19 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 V2
               </button>
-              <span className="text-[11px] text-[#C5C5CE]">Trackers</span>
+              <span className="truncate text-[11px] text-[#C5C5CE]">Trackers</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQuickAddTracker();
+                }}
+                title="Stack another Rider Tracker at playhead"
+                className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-amber-500/30 text-amber-200 hover:bg-amber-500 hover:text-[#111317] transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
               <button
                 onClick={() => onUpdateTrackMeta({ v2Locked: !project.trackMeta.v2Locked })}
                 className="p-0.5 text-[#7A7A85] hover:text-white"
@@ -694,13 +950,38 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
             </div>
           </div>
 
+          {/* VO Stacked Overlay Videos & Rear-Cam PiP (auto-appears when stacked) */}
+          {voRowHeight > 0 && (
+            <div
+              style={{ height: `${voRowHeight}px` }}
+              className="flex shrink-0 items-center justify-between border-b border-[#2B2B31] bg-[#1E222B] px-2"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] bg-[#0EA5E9]/30 font-mono-tabular text-[9px] font-bold text-sky-200">
+                  V+
+                </span>
+                <span className="truncate text-[11px] text-sky-200">Video Layers</span>
+              </div>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  overlayVideoFilesRef.current?.click();
+                }}
+                title="Stack another Overlay / PiP video file on top"
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] bg-[#0EA5E9]/35 text-sky-100 hover:bg-[#0EA5E9] hover:text-white transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
           {/* V1 Primary Video Track */}
-          <div className="flex h-[50px] items-center justify-between border-b-2 border-[#34343C] px-2">
-            <div className="flex items-center gap-1.5">
+          <div className="relative flex h-[50px] shrink-0 items-center justify-between border-b-2 border-[#34343C] px-2">
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('V1')}
                 title="Target Track V1"
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
                   targetedTracks.V1
                     ? 'bg-[#2680EB] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6] hover:text-white'
@@ -708,9 +989,19 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 V1
               </button>
-              <span className="text-[11px] font-medium text-[#E8E8ED]">Video 1</span>
+              <span className="truncate text-[11px] font-medium text-[#E8E8ED]">Video 1</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenAddMenu((m) => (m === 'video' ? null : 'video'));
+                }}
+                title="Add video clips, stack overlay videos on top, or add Rear-Cam PiP"
+                className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-[#2680EB]/35 text-sky-200 hover:bg-[#2680EB] hover:text-white transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
               <button
                 onClick={() => onUpdateTrackMeta({ v1Locked: !project.trackMeta.v1Locked })}
                 className="p-0.5 text-[#7A7A85] hover:text-white"
@@ -734,15 +1025,52 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 )}
               </button>
             </div>
+            {openAddMenu === 'video' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-2 bottom-full z-50 mb-0.5 w-56 rounded-md border border-white/15 bg-[#181B20] p-1 shadow-xl text-[11px]"
+              >
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    overlayVideoFilesRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-100 hover:bg-white/10"
+                >
+                  <Layers className="h-3.5 w-3.5 text-sky-400" />
+                  Stack Overlay / PiP Video(s)
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    mainVideoFilesRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <Film className="h-3.5 w-3.5 text-[#3B82F6]" />
+                  Append Video Clip(s) to V1
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    rearCamFileRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <Camera className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  Synced Rear-Cam PiP Clip
+                </button>
+              </div>
+            )}
           </div>
 
           {/* A1 Camera Audio */}
-          <div className="flex h-8 items-center justify-between border-b border-[#2B2B31] px-2">
-            <div className="flex items-center gap-1.5">
+          <div className="flex h-8 shrink-0 items-center justify-between border-b border-[#2B2B31] px-2">
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('A1')}
                 title="Target Track A1"
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
                   targetedTracks.A1
                     ? 'bg-[#2680EB] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6] hover:text-white'
@@ -750,9 +1078,9 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 A1
               </button>
-              <span className="text-[11px] text-[#C5C5CE]">Audio 1</span>
+              <span className="truncate text-[11px] text-[#C5C5CE]">Audio 1</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 onClick={() => onUpdateAudio({ a1Muted: !project.audio.a1Muted })}
                 className={`flex h-4 w-4 items-center justify-center rounded-[2px] text-[9px] font-bold transition-colors ${
@@ -778,13 +1106,16 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
             </div>
           </div>
 
-          {/* A2 Music Track */}
-          <div className="flex h-8 items-center justify-between border-b border-[#2B2B31] px-2">
-            <div className="flex items-center gap-1.5">
+          {/* A2 Music + Stacked Extra Audio Layers */}
+          <div
+            style={{ height: `${a2RowHeight}px` }}
+            className="relative flex shrink-0 items-center justify-between border-b border-[#2B2B31] px-2"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('A2')}
                 title="Target Track A2"
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold transition-colors ${
                   targetedTracks.A2
                     ? 'bg-[#2680EB] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6] hover:text-white'
@@ -792,9 +1123,21 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 A2
               </button>
-              <span className="text-[11px] text-[#C5C5CE]">Music</span>
+              <span className="truncate text-[11px] text-[#C5C5CE]">
+                {extraAudios.length > 0 ? `Audio (${extraAudios.length + 1})` : 'Music'}
+              </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenAddMenu((m) => (m === 'audio' ? null : 'audio'));
+                }}
+                title="Add music or stack multiple audio files on top of each other"
+                className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-teal-500/35 text-teal-200 hover:bg-teal-500 hover:text-[#111317] transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
               <button
                 onClick={() => onUpdateAudio({ a2Muted: !project.audio.a2Muted })}
                 className={`flex h-4 w-4 items-center justify-center rounded-[2px] text-[9px] font-bold transition-colors ${
@@ -818,14 +1161,41 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 S
               </button>
             </div>
+            {openAddMenu === 'audio' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-2 bottom-full z-50 mb-0.5 w-56 rounded-md border border-white/15 bg-[#181B20] p-1 shadow-xl text-[11px]"
+              >
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    extraAudioFilesRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-100 hover:bg-white/10"
+                >
+                  <Layers className="h-3.5 w-3.5 text-teal-400" />
+                  Stack Audio Layer(s) at Playhead
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    musicFileRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <Music className="h-3.5 w-3.5 text-sky-400" />
+                  Set / Replace Main Music (A2)
+                </button>
+              </div>
+            )}
           </div>
 
-          {/* T1 Telemetry Sync Data Track */}
-          <div className="flex flex-1 items-center justify-between px-2">
-            <div className="flex items-center gap-1.5">
+          {/* T1 Telemetry Sync Data Track + Extra FITs */}
+          <div className="relative flex h-[40px] shrink-0 items-center justify-between px-2">
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 onClick={() => toggleTrackTarget('T1')}
-                className={`flex h-5 w-6 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold ${
+                className={`flex h-5 w-6 shrink-0 items-center justify-center rounded-[3px] font-mono-tabular text-[10px] font-bold ${
                   targetedTracks.T1
                     ? 'bg-[#D97706] text-white'
                     : 'bg-[#2B2B32] text-[#9A9AA6]'
@@ -833,12 +1203,51 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               >
                 T1
               </button>
-              <span className="text-[11px] text-[#C5C5CE]">Telemetry</span>
+              <span className="truncate text-[11px] text-[#C5C5CE]">Telemetry</span>
             </div>
-            <span className="font-mono-tabular text-[10px] text-[#8E8E98]">
-              {project.syncOffsetMs >= 0 ? '+' : ''}
-              {(project.syncOffsetMs / 1000).toFixed(1)}s
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenAddMenu((m) => (m === 'telemetry' ? null : 'telemetry'));
+                }}
+                title="Add Ghost PR or Group Ride Teammate .FIT/.GPX files"
+                className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-amber-500/30 text-amber-200 hover:bg-amber-500 hover:text-[#111317] transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+              <span className="font-mono-tabular text-[10px] text-[#8E8E98]">
+                {project.syncOffsetMs >= 0 ? '+' : ''}
+                {(project.syncOffsetMs / 1000).toFixed(1)}s
+              </span>
+            </div>
+            {openAddMenu === 'telemetry' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-2 bottom-full z-50 mb-0.5 w-56 rounded-md border border-white/15 bg-[#181B20] p-1 shadow-xl text-[11px]"
+              >
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    ghostFitFileRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-100 hover:bg-white/10"
+                >
+                  <Flag className="h-3.5 w-3.5 text-emerald-400" />
+                  Add Ghost PR .FIT / .GPX
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenAddMenu(null);
+                    groupFitFilesRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-200 hover:bg-white/10"
+                >
+                  <Users className="h-3.5 w-3.5 text-sky-400" />
+                  Add Teammate .FIT(s) (Leaderboard)
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -846,9 +1255,14 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
         <div
           ref={tracksScrollRef}
           onWheel={handleTimelineWheel}
-          className="relative flex-1 overflow-x-auto overflow-y-hidden bg-[#18181B]"
+          onScroll={(e) => {
+            if (headersScrollRef.current) {
+              headersScrollRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+          }}
+          className="relative flex-1 overflow-x-auto overflow-y-auto bg-[#18181B]"
         >
-          <div className="relative h-full" style={{ width: `${trackWidth}px` }}>
+          <div className="relative min-h-full" style={{ width: `${trackWidth}px` }}>
             {/* PREMIERE PRO 2026 TIME RULER + RENDER STATUS BAR */}
             <div
               onMouseDown={handleRulerMouseDown}
@@ -974,8 +1388,11 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               ))}
             </div>
 
-            {/* TRACK V3: GRAPHICS / TEXT + FT SPONSOR POPUPS */}
-            <div className="relative h-8 border-b border-[#28282E] bg-[#19191D]">
+            {/* TRACK V3: GRAPHICS / TEXT + STACKED IMAGE OVERLAYS + FT SPONSOR POPUPS */}
+            <div
+              style={{ height: `${v3RowHeight}px` }}
+              className="relative border-b border-[#28282E] bg-[#19191D]"
+            >
               {project.textOverlays.map((txt) => {
                 const left = (introDur + txt.startTimeSec) * pxPerSec;
                 const width = Math.max(14, (txt.endTimeSec - txt.startTimeSec) * pxPerSec);
@@ -984,8 +1401,13 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   <div
                     key={txt.id}
                     onClick={() => onSelect({ kind: 'text', id: txt.id })}
-                    style={{ left: `${left}px`, width: `${width}px` }}
-                    className={`group absolute top-[3px] bottom-[3px] flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
+                    style={{
+                      left: `${left}px`,
+                      width: `${width}px`,
+                      top: '3px',
+                      height: v3GraphicRows === 1 ? '26px' : '21px',
+                    }}
+                    className={`group absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
                       isSel
                         ? 'border-white bg-[#A94B75] text-white'
                         : 'border-[#C4668F]/50 bg-[#7E3757] text-[#FCE7F3] hover:bg-[#914065]'
@@ -1013,6 +1435,53 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 );
               })}
 
+              {/* Stacked Image / Logo Graphic Files on V3 */}
+              {graphicOverlays.map((g) => {
+                const left = (introDur + g.startTimeSec) * pxPerSec;
+                const width = Math.max(16, (g.endTimeSec - g.startTimeSec) * pxPerSec);
+                const isSel = selection?.kind === 'graphic' && selection.id === g.id;
+                const hasTextRow =
+                  project.textOverlays.length > 0 ||
+                  (project.hud.showSponsorPopups && (project.sponsorPopups?.length ?? 0) > 0);
+                const rowIdx = (hasTextRow ? 1 : 0) + g.lane;
+                return (
+                  <div
+                    key={g.id}
+                    onClick={() => onSelect({ kind: 'graphic', id: g.id })}
+                    style={{
+                      left: `${left}px`,
+                      width: `${width}px`,
+                      top: `${3 + rowIdx * 24}px`,
+                      height: v3GraphicRows === 1 ? '26px' : '21px',
+                    }}
+                    className={`group absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
+                      isSel
+                        ? 'border-white bg-[#9333EA] text-white'
+                        : 'border-fuchsia-400/55 bg-[#6B21A8] text-fuchsia-100 hover:bg-[#7E22CE]'
+                    }`}
+                  >
+                    <div
+                      onMouseDown={(e) =>
+                        startItemTrim(e, 'graphic', g.id, 'left', g.startTimeSec, g.endTimeSec)
+                      }
+                      title="Trim Graphic In"
+                      className="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                    />
+                    <span className="flex h-full items-center bg-black/25 px-1 font-mono-tabular text-[8px] font-bold text-fuchsia-200">
+                      IMG
+                    </span>
+                    <span className="truncate px-1.5">{g.name}</span>
+                    <div
+                      onMouseDown={(e) =>
+                        startItemTrim(e, 'graphic', g.id, 'right', g.startTimeSec, g.endTimeSec)
+                      }
+                      title="Trim Graphic Out"
+                      className="absolute top-0 bottom-0 right-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                    />
+                  </div>
+                );
+              })}
+
               {/* Sponsored Lower-Third Mid-Roll Popups on Track V3 */}
               {project.hud.showSponsorPopups &&
                 (project.sponsorPopups ?? []).map((sp) => {
@@ -1023,8 +1492,8 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                       key={sp.id}
                       onClick={() => onSeek(introDur + sp.timeSec + 0.4)}
                       title={`Sponsor Popup: ${sp.sponsorName} — ${sp.headline} (Click to preview)`}
-                      style={{ left: `${left}px`, width: `${width}px` }}
-                      className="absolute top-[4px] bottom-[4px] flex items-center overflow-hidden rounded-[3px] border border-[#288FD4]/75 bg-[#12456D] px-1 text-left text-[9px] font-semibold text-sky-100 hover:bg-[#19598B]"
+                      style={{ left: `${left}px`, width: `${width}px`, top: '4px', height: '20px' }}
+                      className="absolute flex items-center overflow-hidden rounded-[3px] border border-[#288FD4]/75 bg-[#12456D] px-1 text-left text-[9px] font-semibold text-sky-100 hover:bg-[#19598B]"
                     >
                       <span className="truncate">FT · {sp.headline}</span>
                     </button>
@@ -1032,18 +1501,27 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 })}
             </div>
 
-            {/* TRACK V2: RIDER TRACKERS (PREMIERE GOLD-AMBER CLIPS + KEYFRAMES) */}
-            <div className="relative h-8 border-b border-[#28282E] bg-[#18181C]">
+            {/* TRACK V2: STACKED RIDER TRACKERS (PREMIERE GOLD-AMBER CLIPS + KEYFRAMES) */}
+            <div
+              style={{ height: `${v2RowHeight}px` }}
+              className="relative border-b border-[#28282E] bg-[#18181C]"
+            >
               {project.riderTrackers.map((tr) => {
                 const left = (introDur + tr.startTimeSec) * pxPerSec;
                 const width = Math.max(14, (tr.endTimeSec - tr.startTimeSec) * pxPerSec);
                 const isSel = selection?.kind === 'tracker' && selection.id === tr.id;
+                const lane = trackerLaneMap.map.get(tr.id) ?? 0;
                 return (
                   <div
                     key={tr.id}
                     onClick={() => onSelect({ kind: 'tracker', id: tr.id })}
-                    style={{ left: `${left}px`, width: `${width}px` }}
-                    className={`group absolute top-[3px] bottom-[3px] flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
+                    style={{
+                      left: `${left}px`,
+                      width: `${width}px`,
+                      top: `${3 + lane * 24}px`,
+                      height: trackerLaneMap.rowCount === 1 ? '26px' : '21px',
+                    }}
+                    className={`group absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
                       isSel
                         ? 'border-white bg-[#B67C23] text-white'
                         : 'border-[#D99B38]/45 bg-[#7A5318] text-[#FEF3C7] hover:bg-[#8E611D]'
@@ -1081,6 +1559,95 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 );
               })}
             </div>
+
+            {/* TRACK VO: STACKED OVERLAY VIDEO LAYERS + SYNCED REAR-CAM PIP */}
+            {voRowHeight > 0 && (
+              <div
+                style={{ height: `${voRowHeight}px` }}
+                className="relative border-b border-[#28282E] bg-[#161922]"
+              >
+                {overlayVideos.map((ov) => {
+                  const left = (introDur + ov.startTimeSec) * pxPerSec;
+                  const width = Math.max(16, (ov.endTimeSec - ov.startTimeSec) * pxPerSec);
+                  const isSel = selection?.kind === 'overlayVideo' && selection.id === ov.id;
+                  return (
+                    <div
+                      key={ov.id}
+                      onClick={() => onSelect({ kind: 'overlayVideo', id: ov.id })}
+                      style={{
+                        left: `${left}px`,
+                        width: `${width}px`,
+                        top: `${3 + ov.lane * 24}px`,
+                        height: '21px',
+                      }}
+                      className={`group absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
+                        isSel
+                          ? 'border-white bg-[#0284C7] text-white'
+                          : 'border-sky-400/55 bg-[#0C4A6E] text-sky-100 hover:bg-[#075985]'
+                      }`}
+                    >
+                      <div
+                        onMouseDown={(e) =>
+                          startItemTrim(
+                            e,
+                            'overlayVideo',
+                            ov.id,
+                            'left',
+                            ov.startTimeSec,
+                            ov.endTimeSec
+                          )
+                        }
+                        title="Trim Video Layer In"
+                        className="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                      />
+                      <span className="flex h-full items-center bg-black/30 px-1 font-mono-tabular text-[8px] font-bold text-sky-200">
+                        V{ov.lane + 2}
+                      </span>
+                      <span className="truncate px-1.5">
+                        {ov.name} · {ov.widthPct}%
+                      </span>
+                      <div
+                        onMouseDown={(e) =>
+                          startItemTrim(
+                            e,
+                            'overlayVideo',
+                            ov.id,
+                            'right',
+                            ov.startTimeSec,
+                            ov.endTimeSec
+                          )
+                        }
+                        title="Trim Video Layer Out"
+                        className="absolute top-0 bottom-0 right-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                      />
+                    </div>
+                  );
+                })}
+                {project.rearCam?.enabled && (
+                  <div
+                    onClick={() => {
+                      onSelect(null);
+                      onSeek(introDur + 0.2);
+                    }}
+                    title={`Synced Rear-Cam PiP: ${project.rearCam.name}`}
+                    style={{
+                      left: `${introOffsetPx}px`,
+                      width: `${Math.max(16, totalDurationSec * pxPerSec)}px`,
+                      top: `${3 + (voVideoRowCount - 1) * 24}px`,
+                      height: '21px',
+                    }}
+                    className="absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border border-amber-400/60 bg-[#78350F]/85 px-1.5 text-[10px] font-medium text-amber-100 hover:bg-[#92400E]"
+                  >
+                    <span className="mr-1.5 font-mono-tabular text-[8px] font-bold text-amber-300">
+                      REAR PiP
+                    </span>
+                    <span className="truncate">
+                      {project.rearCam.name} · {(project.rearCam.syncOffsetMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* TRACK V1: INTRO SLATE + PREMIERE PRO 2026 VIDEO CLIPS + TRANSITION BOWTIES + MVR + OUTRO */}
             <div className="relative h-[50px] border-b-2 border-[#34343C] bg-[#1A1A1F]">
@@ -1503,12 +2070,15 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               </div>
             </div>
 
-            {/* TRACK A2: MUSIC TRACK + DETECTED BEAT & DROP MARKERS */}
-            <div className="relative h-8 border-b border-[#28282E] bg-[#16171A]">
+            {/* TRACK A2: MUSIC TRACK + STACKED EXTRA AUDIO LAYERS + BEAT MARKERS */}
+            <div
+              style={{ height: `${a2RowHeight}px` }}
+              className="relative border-b border-[#28282E] bg-[#16171A]"
+            >
               {project.audio.musicName ? (
                 <div
                   style={{ width: `${Math.max(16, fullTimelineSec * pxPerSec)}px` }}
-                  className={`relative top-[3px] h-[26px] overflow-hidden rounded-[3px] border ${
+                  className={`relative top-[3px] h-[25px] overflow-hidden rounded-[3px] border ${
                     project.audio.a2Muted
                       ? 'border-white/10 bg-[#22252A] opacity-40'
                       : 'border-[#2D9DA8]/55 bg-[#194E59]'
@@ -1539,10 +2109,57 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="flex h-full items-center px-3 text-[10px] text-[#5B5B66]">
-                  Drop MP3/WAV to score Track A2 · Beat grid: {project.beatSync?.bpm ?? 124} BPM
+                <div className="flex h-[28px] items-center px-3 text-[10px] text-[#5B5B66]">
+                  Click + on A2 to add music or stack extra audio layers · Beat grid: {project.beatSync?.bpm ?? 124} BPM
                 </div>
               )}
+
+              {/* Stacked Extra Audio Files (Commentary, SFX, Secondary Music) */}
+              {extraAudios.map((ea) => {
+                const left = ea.startTimeSec * pxPerSec;
+                const width = Math.max(18, (ea.endTimeSec - ea.startTimeSec) * pxPerSec);
+                const isSel = selection?.kind === 'extraAudio' && selection.id === ea.id;
+                return (
+                  <div
+                    key={ea.id}
+                    onClick={() => onSelect({ kind: 'extraAudio', id: ea.id })}
+                    style={{
+                      left: `${left}px`,
+                      width: `${width}px`,
+                      top: `${31 + ea.lane * 24}px`,
+                      height: '21px',
+                    }}
+                    className={`group absolute flex cursor-pointer items-center overflow-hidden rounded-[3px] border text-left text-[10px] font-medium transition-colors ${
+                      ea.muted
+                        ? 'border-white/15 bg-[#22252A] text-slate-400 opacity-55'
+                        : isSel
+                        ? 'border-white bg-[#0D9488] text-white'
+                        : 'border-teal-400/55 bg-[#115E59] text-teal-100 hover:bg-[#0F766E]'
+                    }`}
+                  >
+                    <div
+                      onMouseDown={(e) =>
+                        startItemTrim(e, 'extraAudio', ea.id, 'left', ea.startTimeSec, ea.endTimeSec)
+                      }
+                      title="Trim Audio Layer In"
+                      className="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                    />
+                    <span className="flex h-full items-center bg-black/30 px-1 font-mono-tabular text-[8px] font-bold text-teal-200">
+                      A{ea.lane + 3}
+                    </span>
+                    <span className="truncate px-1.5">
+                      {ea.name} · {Math.round(ea.volume * 100)}%
+                    </span>
+                    <div
+                      onMouseDown={(e) =>
+                        startItemTrim(e, 'extraAudio', ea.id, 'right', ea.startTimeSec, ea.endTimeSec)
+                      }
+                      title="Trim Audio Layer Out"
+                      className="absolute top-0 bottom-0 right-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/40"
+                    />
+                  </div>
+                );
+              })}
 
               {/* Musical Beat Ticks & Beat-Drop Gold Diamonds */}
               {(project.beatSync?.beatTimesSec ?? []).slice(0, 260).map((bSec, i) => {

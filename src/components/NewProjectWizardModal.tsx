@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Award,
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   Trash2,
   Upload,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -47,9 +49,12 @@ import {
 } from '../engine/telemetryParser';
 import type {
   AspectRatio,
+  GroupRiderEntry,
   IntroSlateConfig,
   MostValuableRiderConfig,
   OutroCardConfig,
+  PipCorner,
+  RearCamPipConfig,
   RideTelemetry,
   StudioProject,
   TransitionType,
@@ -59,7 +64,9 @@ import type {
 export interface WizardBuildPayload {
   project: StudioProject;
   ride: RideTelemetry;
+  ghostRide: RideTelemetry | null;
   clipFiles: { id: string; file: File; needsTranscode: boolean }[];
+  rearCamFile: { file: File; needsTranscode: boolean } | null;
   musicFile: File | null;
   autoDetectLocationNames: boolean;
 }
@@ -254,6 +261,20 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const [musicFile, setMusicFile] = useState<File | null>(null);
   const [musicUrl, setMusicUrl] = useState<string | null>(null);
 
+  // Optional Rear-Camera PiP + Extra FIT/GPX (Ghost PR & Multi-Rider Group Ride)
+  const [rearCamFile, setRearCamFile] = useState<File | null>(null);
+  const [rearCamNeedsTranscode, setRearCamNeedsTranscode] = useState(false);
+  const [rearCamConfig, setRearCamConfig] = useState<RearCamPipConfig | null>(null);
+  const [probingRearCam, setProbingRearCam] = useState(false);
+
+  const [ghostRide, setGhostRide] = useState<RideTelemetry | null>(null);
+  const [ghostFileName, setGhostFileName] = useState<string | null>(null);
+  const [parsingGhost, setParsingGhost] = useState(false);
+
+  const [extraGroupRiders, setExtraGroupRiders] = useState<GroupRiderEntry[]>([]);
+  const [parsingGroupRiders, setParsingGroupRiders] = useState(false);
+  const [extraFitError, setExtraFitError] = useState<string | null>(null);
+
   // Step 2: Quick Mix state
   const [mixPreset, setMixPreset] = useState<QuickMixPreset>('chronological');
   const [transitionPack, setTransitionPack] = useState<TransitionPackId>('bike-dynamic');
@@ -336,6 +357,9 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
   const videoInputRef = useRef<HTMLInputElement>(null);
   const musicInputRef = useRef<HTMLInputElement>(null);
   const mvrPhotoInputRef = useRef<HTMLInputElement>(null);
+  const rearCamInputRef = useRef<HTMLInputElement>(null);
+  const ghostFitInputRef = useRef<HTMLInputElement>(null);
+  const groupFitInputRef = useRef<HTMLInputElement>(null);
 
   // Reset step to 1 when re-opening fresh
   useEffect(() => {
@@ -450,6 +474,95 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
       });
     } finally {
       setProbingClips(false);
+    }
+  };
+
+  const handleLoadRearCamFile = async (file: File) => {
+    setProbingRearCam(true);
+    try {
+      const probed = await probeVideoFile(file);
+      let syncOffsetMs = 0;
+      const primaryEpoch = clips[0]?.creationEpochMs;
+      if (primaryEpoch && probed.creationEpochMs) {
+        const deltaMs = primaryEpoch - probed.creationEpochMs;
+        if (Math.abs(deltaMs) < 1000 * 60 * 60 * 3) {
+          syncOffsetMs = Math.round(deltaMs);
+        }
+      }
+      setRearCamFile(file);
+      setRearCamNeedsTranscode(probed.needsTranscode);
+      setRearCamConfig({
+        enabled: true,
+        sourceType: 'file',
+        name: file.name,
+        videoUrl: probed.videoUrl,
+        syncOffsetMs,
+        corner: 'bottom-right',
+        sizePct: 26,
+        mirrorHorizontal: true,
+      });
+    } finally {
+      setProbingRearCam(false);
+    }
+  };
+
+  const handleLoadGhostFit = async (file: File) => {
+    setParsingGhost(true);
+    setExtraFitError(null);
+    try {
+      const parsed = await parseTelemetryFile(file);
+      setGhostRide(parsed);
+      setGhostFileName(file.name);
+    } catch (err) {
+      setExtraFitError(
+        err instanceof Error ? err.message : 'Could not read Ghost PR .FIT/.GPX file.'
+      );
+    } finally {
+      setParsingGhost(false);
+    }
+  };
+
+  const handleAddGroupFitFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setParsingGroupRiders(true);
+    setExtraFitError(null);
+    const palette = ['#38BDF8', '#22C55E', '#A855F7', '#F43F5E', '#FACC15', '#14B8A6'];
+    try {
+      const parsedEntries: GroupRiderEntry[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const parsed = await parseTelemetryFile(file);
+        const cleanName = cleanRideTitleFromFilename(file.name).slice(0, 22);
+        const tag =
+          cleanName
+            .split(/\s+/)
+            .map((w) => w[0]?.toUpperCase())
+            .join('')
+            .slice(0, 3) || 'FIT';
+        const baseW = Math.max(120, ride?.summary.avgPowerW || 235);
+        const mateW = Math.max(100, parsed.summary.avgPowerW || 220);
+        const idx = extraGroupRiders.length + parsedEntries.length;
+        parsedEntries.push({
+          id: `gr-wiz-${Date.now().toString(36)}-${idx}`,
+          name: cleanName || `Teammate ${idx + 1}`,
+          tag,
+          color: palette[idx % palette.length],
+          weightKg: 70,
+          powerOffsetPct: Number((((mateW - baseW) / baseW) * 100).toFixed(1)),
+          speedOffsetKph: Number(
+            ((parsed.summary.avgSpeedKph || 32) - (ride?.summary.avgSpeedKph || 32)).toFixed(1)
+          ),
+          telemetry: parsed,
+        });
+      }
+      setExtraGroupRiders((prev) => [...prev, ...parsedEntries]);
+    } catch (err) {
+      setExtraFitError(
+        err instanceof Error ? err.message : 'Could not parse one of the teammate .FIT/.GPX files.'
+      );
+    } finally {
+      setParsingGroupRiders(false);
     }
   };
 
@@ -592,16 +705,23 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
       outroCard,
       hudKeep,
       musicFile: musicFile && musicUrl ? { name: musicFile.name, url: musicUrl } : null,
+      rearCam: rearCamConfig,
+      hasGhostRide: Boolean(ghostRide),
+      extraGroupRiders,
     });
 
     onComplete({
       project: assembled,
       ride,
+      ghostRide,
       clipFiles: includedClips.map((c) => ({
         id: c.id,
         file: c.file,
         needsTranscode: c.needsTranscode,
       })),
+      rearCamFile: rearCamFile
+        ? { file: rearCamFile, needsTranscode: rearCamNeedsTranscode }
+        : null,
       musicFile,
       autoDetectLocationNames: hudKeep.showLocationBadge && hudKeep.autoDetectLocationNames,
     });
@@ -669,6 +789,41 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                 }
               };
               reader.readAsDataURL(f);
+            }
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={rearCamInputRef}
+          type="file"
+          accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.mts,.m2ts,.insv,.360"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleLoadRearCamFile(f);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={ghostFitInputRef}
+          type="file"
+          accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleLoadGhostFit(f);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={groupFitInputRef}
+          type="file"
+          accept=".fit,.gpx,.tcx,.FIT,.GPX,.TCX"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleAddGroupFitFiles(e.target.files);
             }
             e.target.value = '';
           }}
@@ -984,6 +1139,250 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                       Add Track
                     </button>
                   )}
+                </div>
+              </div>
+
+              {/* Optional Multi-Cam & Multi-Rider Preloads: Rear-Cam PiP + Ghost PR + Group Ride FITs */}
+              <div className="space-y-3 rounded-lg border border-white/[0.08] bg-[#181B20] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">
+                      Optional Multi-Cam &amp; Extra .FIT/.GPX Preloads
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Add a synced Rear-Cam PiP overlay, a Ghost PR file, or teammates&apos; .FIT/.GPX files for a live Group Ride Leaderboard.
+                    </p>
+                  </div>
+                </div>
+
+                {extraFitError && (
+                  <p className="text-xs text-rose-400">{extraFitError}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {/* 1. Rear-Camera Clip (Synced PiP) */}
+                  <div className="flex flex-col justify-between rounded-md border border-white/[0.07] bg-[#111317] p-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                          <Camera className="h-3.5 w-3.5 text-[#F59E0B]" />
+                          Rear-Cam PiP
+                        </span>
+                        {rearCamConfig && (
+                          <button
+                            onClick={() => {
+                              setRearCamFile(null);
+                              setRearCamConfig(null);
+                              setRearCamNeedsTranscode(false);
+                            }}
+                            className="text-[10px] text-slate-400 hover:text-rose-300"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      {probingRearCam ? (
+                        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-300">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F59E0B]" />
+                          Syncing rear camera...
+                        </div>
+                      ) : rearCamConfig ? (
+                        <div className="mt-2 space-y-2">
+                          <div className="truncate text-[11px] font-medium text-amber-200">
+                            {rearCamConfig.name}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                            <select
+                              value={rearCamConfig.corner}
+                              onChange={(e) =>
+                                setRearCamConfig((prev) =>
+                                  prev ? { ...prev, corner: e.target.value as PipCorner } : prev
+                                )
+                              }
+                              className="rounded border border-white/10 bg-[#181B20] px-1.5 py-1 text-slate-200"
+                            >
+                              <option value="bottom-right">Bottom Right</option>
+                              <option value="top-right">Top Right</option>
+                              <option value="top-left">Top Left</option>
+                              <option value="bottom-left">Bottom Left</option>
+                            </select>
+                            <label className="flex items-center justify-between gap-1 rounded border border-white/10 bg-[#181B20] px-1.5 py-1 text-slate-300">
+                              <span>Size</span>
+                              <span className="font-mono tabular-nums">{rearCamConfig.sizePct}%</span>
+                            </label>
+                          </div>
+                          <input
+                            type="range"
+                            min={18}
+                            max={38}
+                            value={rearCamConfig.sizePct}
+                            onChange={(e) =>
+                              setRearCamConfig((prev) =>
+                                prev ? { ...prev, sizePct: Number(e.target.value) } : prev
+                              )
+                            }
+                            className="w-full accent-[#F59E0B]"
+                          />
+                          <div className="flex items-center justify-between text-[10px] text-slate-400">
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={rearCamConfig.mirrorHorizontal}
+                                onChange={(e) =>
+                                  setRearCamConfig((prev) =>
+                                    prev ? { ...prev, mirrorHorizontal: e.target.checked } : prev
+                                  )
+                                }
+                                className="h-3 w-3 accent-[#F59E0B]"
+                              />
+                              Mirror rear view
+                            </label>
+                            <span className="font-mono tabular-nums">
+                              {rearCamConfig.syncOffsetMs >= 0 ? '+' : ''}
+                              {(rearCamConfig.syncOffsetMs / 1000).toFixed(1)}s sync
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                          Synced saddle/rear camera Picture-in-Picture window.
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      onClick={() => rearCamInputRef.current?.click()}
+                      className="mt-2.5 flex w-full items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] py-1.5 text-[11px] font-medium text-slate-200 hover:border-[#F59E0B]/60"
+                    >
+                      <Plus className="h-3 w-3 text-[#F59E0B]" />
+                      {rearCamConfig ? 'Replace Rear Clip' : 'Add Rear-Cam Clip'}
+                    </button>
+                  </div>
+
+                  {/* 2. Ghost PR Comparison (.FIT / .GPX) */}
+                  <div className="flex flex-col justify-between rounded-md border border-white/[0.07] bg-[#111317] p-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                          <Flag className="h-3.5 w-3.5 text-emerald-400" />
+                          Ghost PR File
+                        </span>
+                        {ghostRide && (
+                          <button
+                            onClick={() => {
+                              setGhostRide(null);
+                              setGhostFileName(null);
+                            }}
+                            className="text-[10px] text-slate-400 hover:text-rose-300"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      {parsingGhost ? (
+                        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-300">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                          Parsing Ghost PR...
+                        </div>
+                      ) : ghostRide ? (
+                        <div className="mt-2 space-y-1">
+                          <div className="truncate text-[11px] font-medium text-emerald-300">
+                            {ghostFileName || ghostRide.name}
+                          </div>
+                          <div className="font-mono text-[10px] tabular-nums text-slate-400">
+                            {isImp
+                              ? `${(ghostRide.summary.totalDistanceKm * 0.621371).toFixed(1)} mi`
+                              : `${ghostRide.summary.totalDistanceKm.toFixed(1)} km`}{' '}
+                            · {formatRideClock(ghostRide.summary.durationSec)} ·{' '}
+                            {Math.round(ghostRide.summary.avgPowerW)}W avg
+                          </div>
+                          <div className="text-[10px] text-emerald-400/90">
+                            Live Ghost PR +/- time delta enabled
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                          Compare live against a prior attempt or PR `.FIT`/`.GPX` file.
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      onClick={() => ghostFitInputRef.current?.click()}
+                      className="mt-2.5 flex w-full items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] py-1.5 text-[11px] font-medium text-slate-200 hover:border-emerald-500/60"
+                    >
+                      <Plus className="h-3 w-3 text-emerald-400" />
+                      {ghostRide ? 'Replace Ghost PR' : 'Add Ghost .FIT/.GPX'}
+                    </button>
+                  </div>
+
+                  {/* 3. Multi-Rider Group Leaderboard (.FIT / .GPX) */}
+                  <div className="flex flex-col justify-between rounded-md border border-white/[0.07] bg-[#111317] p-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                          <Users className="h-3.5 w-3.5 text-[#38BDF8]" />
+                          Group Ride FITs
+                        </span>
+                        {extraGroupRiders.length > 0 && (
+                          <span className="font-mono text-[10px] tabular-nums text-sky-300">
+                            +{extraGroupRiders.length} rider{extraGroupRiders.length === 1 ? '' : 's'}
+                          </span>
+                        )}
+                      </div>
+                      {parsingGroupRiders ? (
+                        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-300">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#38BDF8]" />
+                          Syncing teammate FITs...
+                        </div>
+                      ) : extraGroupRiders.length > 0 ? (
+                        <div className="mt-2 max-h-24 space-y-1.5 overflow-y-auto pr-0.5">
+                          {extraGroupRiders.map((gr) => (
+                            <div
+                              key={gr.id}
+                              className="flex items-center gap-1.5 rounded bg-[#181B20] px-2 py-1 text-[10px]"
+                            >
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: gr.color }}
+                              />
+                              <input
+                                value={gr.name}
+                                onChange={(e) =>
+                                  setExtraGroupRiders((prev) =>
+                                    prev.map((x) =>
+                                      x.id === gr.id ? { ...x, name: e.target.value } : x
+                                    )
+                                  )
+                                }
+                                className="min-w-0 flex-1 bg-transparent text-slate-100 focus:outline-none"
+                              />
+                              <span className="shrink-0 font-mono tabular-nums text-slate-400">
+                                {Math.round(gr.telemetry?.summary.avgPowerW ?? 0)}W
+                              </span>
+                              <button
+                                onClick={() =>
+                                  setExtraGroupRiders((prev) => prev.filter((x) => x.id !== gr.id))
+                                }
+                                className="text-slate-500 hover:text-rose-300"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                          Add teammates&apos; `.FIT`/`.GPX` files to power a live multi-rider leaderboard.
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      onClick={() => groupFitInputRef.current?.click()}
+                      className="mt-2.5 flex w-full items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] py-1.5 text-[11px] font-medium text-slate-200 hover:border-[#38BDF8]/60"
+                    >
+                      <Plus className="h-3 w-3 text-[#38BDF8]" />
+                      {extraGroupRiders.length > 0 ? 'Add More Teammate FITs' : 'Add Teammate .FIT(s)'}
+                    </button>
+                  </div>
                 </div>
               </div>
 

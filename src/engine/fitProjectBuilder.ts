@@ -2,11 +2,13 @@ import { createDefaultWidgetOffsets } from './demoRide';
 import { computeTimelinePlacements } from './telemetryParser';
 import type {
   AspectRatio,
+  GroupRiderEntry,
   IntroSlateConfig,
   LocationWaypoint,
   MapLayerId,
   MostValuableRiderConfig,
   OutroCardConfig,
+  RearCamPipConfig,
   RideTelemetry,
   SegmentZone,
   SponsorPopup,
@@ -661,6 +663,9 @@ export interface AssembleProjectParams {
   outroCard: OutroCardConfig;
   hudKeep: HudKeepOptions;
   musicFile?: { name: string; url: string } | null;
+  rearCam?: RearCamPipConfig | null;
+  hasGhostRide?: boolean;
+  extraGroupRiders?: GroupRiderEntry[];
 }
 
 /**
@@ -681,6 +686,9 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
     outroCard,
     hudKeep,
     musicFile,
+    rearCam,
+    hasGhostRide = false,
+    extraGroupRiders = [],
   } = params;
 
   const activeDrafts = clips.filter((c) => c.included);
@@ -823,6 +831,7 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
     introSlate,
     mvrCard,
     outroCard,
+    rearCam: rearCam ?? undefined,
     groupRiders: [
       {
         id: 'rider-primary',
@@ -834,11 +843,15 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
         powerOffsetPct: 0,
         speedOffsetKph: 0,
       },
+      ...extraGroupRiders,
     ],
     sponsorPopups,
     clips: finalClips,
+    overlayVideoClips: [],
     riderTrackers: [],
     textOverlays,
+    graphicOverlays: [],
+    extraAudioClips: [],
     audio: {
       a1Muted: false,
       a1Solo: false,
@@ -879,7 +892,7 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
       mapCameraMode: 'overview',
       routeColorMode: 'grade',
       privacyZoneMeters: 0,
-      showGhostComparison: false,
+      showGhostComparison: hasGhostRide,
       showVariaRadar: false,
       showLapSplits: hudKeep.showLapSplits,
       showOutroCard: outroCard.enabled,
@@ -894,7 +907,7 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
       showSegmentBanner: keptSegments.length > 0,
       showLocationBadge: hudKeep.showLocationBadge,
       locationDisplayMode: 'both',
-      showLeaderboard: false,
+      showLeaderboard: extraGroupRiders.length > 0,
       showSponsorPopups: hudKeep.showSponsorPopups,
     },
   };
