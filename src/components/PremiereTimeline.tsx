@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { TRANSITION_OPTIONS } from '../data/hudCatalog';
 import {
+  computeSequenceCardsLayout,
   computeTimelinePlacements,
   mapRideTimeToTimeline,
 } from '../engine/telemetryParser';
@@ -83,7 +84,12 @@ interface PremiereTimelineProps {
   onSeek: (sec: number) => void;
   onSelect: (target: SelectionTarget) => void;
   onSplitClipAt: (clipId: string, splitTimelineSec: number) => void;
-  onTrimClip: (clipId: string, trimStartSec: number, trimEndSec: number) => void;
+  onTrimClip: (
+    clipId: string,
+    trimStartSec: number,
+    trimEndSec: number,
+    timelineStartSec?: number
+  ) => void;
   onSlipClip?: (
     clipId: string,
     trimStartSec: number,
@@ -92,6 +98,9 @@ interface PremiereTimelineProps {
   ) => void;
   onRateStretchClip?: (clipId: string, speedMultiplier: number) => void;
   onReorderClips: (fromIndex: number, toIndex: number) => void;
+  onMoveClip?: (clipId: string, nextRideStartSec: number, finalizeOrder?: boolean) => void;
+  onMoveCard?: (cardKind: 'mvr' | 'outro', nextStartSec: number, nextDurationSec?: number) => void;
+  onCloseV1Gap?: (gapStartFullSec: number, gapEndFullSec: number) => void;
   onTrimTracker: (trackerId: string, startTimeSec: number, endTimeSec: number) => void;
   onTrimText: (textId: string, startTimeSec: number, endTimeSec: number) => void;
   onTrimGraphic: (graphicId: string, startTimeSec: number, endTimeSec: number) => void;
@@ -214,6 +223,9 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
   onSlipClip,
   onRateStretchClip,
   onReorderClips,
+  onMoveClip,
+  onMoveCard,
+  onCloseV1Gap,
   onTrimTracker,
   onTrimText,
   onTrimGraphic,
@@ -331,20 +343,70 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     [project.clips]
   );
 
-  const introDur = project.introSlate?.enabled
-    ? Math.max(2, project.introSlate.durationSec || 7)
-    : 0;
-  const mvrDur = project.mvrCard?.enabled
-    ? Math.max(2, project.mvrCard.durationSec || 4)
-    : 0;
-  const outroDur =
-    (project.outroCard ? project.outroCard.enabled : project.hud.showOutroCard)
-      ? Math.max(2, project.outroCard?.durationSec || 4)
-      : 0;
-  const fullTimelineSec = introDur + totalDurationSec + mvrDur + outroDur;
+  const cardsLayout = useMemo(
+    () => computeSequenceCardsLayout(project, totalDurationSec),
+    [
+      project.introSlate,
+      project.mvrCard,
+      project.outroCard,
+      project.hud.showOutroCard,
+      totalDurationSec,
+    ]
+  );
+  const {
+    introDur,
+    mvrDur,
+    mvrStartSec,
+    mvrEndSec,
+    outroDur,
+    outroStartSec,
+    outroEndSec,
+    fullTimelineSec,
+  } = cardsLayout;
   const introOffsetPx = introDur * pxPerSec;
-  const trackWidth = Math.max(480, Math.ceil((fullTimelineSec + 3) * pxPerSec));
+  const trailingRunwaySec = Math.max(12, Math.round(fullTimelineSec * 0.18));
+  const trackWidth = Math.max(
+    480,
+    Math.ceil((fullTimelineSec + trailingRunwaySec) * pxPerSec)
+  );
   const isFrameAccurateZoom = pxPerSec >= 240;
+
+  // Compute empty black-space gaps on Track V1 so users can see them clearly or close them in 1 click
+  const v1Gaps = useMemo(() => {
+    const intervals: { start: number; end: number }[] = [];
+    if (introDur > 0) intervals.push({ start: 0, end: introDur });
+    placements.forEach((p) => {
+      intervals.push({
+        start: introDur + p.timelineStartSec,
+        end: introDur + p.timelineEndSec,
+      });
+    });
+    if (mvrDur > 0) intervals.push({ start: mvrStartSec, end: mvrEndSec });
+    if (outroDur > 0) intervals.push({ start: outroStartSec, end: outroEndSec });
+    if (intervals.length === 0) return [];
+    intervals.sort((a, b) => a.start - b.start);
+    const merged: { start: number; end: number }[] = [];
+    for (const iv of intervals) {
+      const last = merged[merged.length - 1];
+      if (!last || iv.start > last.end + 0.02) {
+        merged.push({ ...iv });
+      } else {
+        last.end = Math.max(last.end, iv.end);
+      }
+    }
+    const gaps: { startSec: number; endSec: number; durSec: number }[] = [];
+    if (merged[0].start >= 0.25) {
+      gaps.push({ startSec: 0, endSec: merged[0].start, durSec: merged[0].start });
+    }
+    for (let i = 0; i < merged.length - 1; i++) {
+      const gStart = merged[i].end;
+      const gEnd = merged[i + 1].start;
+      if (gEnd - gStart >= 0.25) {
+        gaps.push({ startSec: gStart, endSec: gEnd, durSec: gEnd - gStart });
+      }
+    }
+    return gaps;
+  }, [introDur, placements, mvrDur, mvrStartSec, mvrEndSec, outroDur, outroStartSec, outroEndSec]);
 
   // Close context menu on outside click or Escape
   useEffect(() => {
@@ -582,11 +644,17 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     onSetTool,
   ]);
 
-  // Magnetic snap targets (Playhead, 0, Intro/Outro, V1 Cuts, Trackers/Graphics/Audio edges, Markers, Beats)
+  // Magnetic snap targets (Playhead, 0, Intro, MVR, Outro, V1 Cuts, Markers, Beats)
   const snapPoints = useMemo(() => {
     const pts = new Set<number>([0, playheadSec, introDur, introDur + totalDurationSec]);
-    if (mvrDur > 0) pts.add(introDur + totalDurationSec + mvrDur);
-    if (outroDur > 0) pts.add(introDur + totalDurationSec + mvrDur + outroDur);
+    if (mvrDur > 0) {
+      pts.add(mvrStartSec);
+      pts.add(mvrEndSec);
+    }
+    if (outroDur > 0) {
+      pts.add(outroStartSec);
+      pts.add(outroEndSec);
+    }
     if (inOutRange?.inSec !== null && inOutRange?.inSec !== undefined) pts.add(inOutRange.inSec);
     if (inOutRange?.outSec !== null && inOutRange?.outSec !== undefined) pts.add(inOutRange.outSec);
     placements.forEach((p) => {
@@ -602,19 +670,26 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     introDur,
     totalDurationSec,
     mvrDur,
+    mvrStartSec,
+    mvrEndSec,
     outroDur,
+    outroStartSec,
+    outroEndSec,
     inOutRange,
     project.customLapMarkersSec,
     project.beatSync,
   ]);
 
-  const applySnapWithGuide = (fullSec: number): { sec: number; snappedTo: number | null } => {
+  const snapWithTargets = (
+    fullSec: number,
+    targets: number[]
+  ): { sec: number; snappedTo: number | null } => {
     if (!snapEnabled) return { sec: fullSec, snappedTo: null };
     const thresholdSec = 10 / Math.max(0.05, pxPerSecRef.current);
     let best = fullSec;
     let bestDist = thresholdSec;
     let snappedTo: number | null = null;
-    for (const pt of snapPoints) {
+    for (const pt of targets) {
       const d = Math.abs(pt - fullSec);
       if (d < bestDist) {
         best = pt;
@@ -624,6 +699,9 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     }
     return { sec: best, snappedTo };
   };
+
+  const applySnapWithGuide = (fullSec: number): { sec: number; snappedTo: number | null } =>
+    snapWithTargets(fullSec, snapPoints);
 
   const toggleTrackTarget = (key: string) => {
     setTargetedTracks((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1048,7 +1126,8 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Pointer-based Drag-to-Reorder (multi-clip with real-time visual glide) OR Slip/Slide (single clip!)
+  // Free horizontal Drag-to-Move for V1 Video Clips (leaves black space or slides flush to close gaps!)
+  // Hold Alt while dragging a clip to slip source In/Out instead.
   const startClipPointerReorder = (
     e: React.MouseEvent,
     fromIdx: number,
@@ -1062,14 +1141,18 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     }
     const placement = placements[fromIdx];
     if (!placement) return;
+
+    const useFreeTimelineMove = Boolean(onMoveClip) && !e.altKey;
     const isSingleClip = placements.length <= 1;
-    if (isSingleClip && !onSlipClip) return;
+    if (!useFreeTimelineMove && isSingleClip && !onSlipClip) return;
 
     e.stopPropagation();
     e.preventDefault();
 
     const startX = e.clientX;
     const initialScrollLeft = tracksScrollRef.current?.scrollLeft ?? 0;
+    const initRideTimelineStart = placement.timelineStartSec;
+    const clipTimelineDur = placement.timelineDurationSec;
     const initTrimStart = placement.clip.trimStartSec;
     const initTrimEnd = placement.clip.trimEndSec;
     const initRideStart = placement.clip.rideStartSec ?? 0;
@@ -1078,17 +1161,39 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     const clipSpan = Math.max(0.4, initTrimEnd - initTrimStart);
     const hasSlipHeadroom = sourceDur - clipSpan > 0.1;
 
+    // Build snap targets excluding the dragged clip's own edges so it snaps cleanly to neighbors, Intro, MVR, Outro & playhead
+    const dragTargetsSet = new Set<number>([0, playheadSec, introDur]);
+    if (mvrDur > 0) {
+      dragTargetsSet.add(mvrStartSec);
+      dragTargetsSet.add(mvrEndSec);
+    }
+    if (outroDur > 0) {
+      dragTargetsSet.add(outroStartSec);
+      dragTargetsSet.add(outroEndSec);
+    }
+    if (inOutRange?.inSec !== null && inOutRange?.inSec !== undefined) dragTargetsSet.add(inOutRange.inSec);
+    if (inOutRange?.outSec !== null && inOutRange?.outSec !== undefined) dragTargetsSet.add(inOutRange.outSec);
+    placements.forEach((p) => {
+      if (p.clip.id === clipId) return;
+      dragTargetsSet.add(introDur + p.timelineStartSec);
+      dragTargetsSet.add(introDur + p.timelineEndSec);
+    });
+    (project.customLapMarkersSec ?? []).forEach((m) => dragTargetsSet.add(introDur + m));
+    (project.beatSync?.dropTimesSec ?? []).forEach((b) => dragTargetsSet.add(introDur + b));
+    const dragTargets = Array.from(dragTargetsSet);
+
     let dragging = false;
     let latestTargetIdx = fromIdx;
+    let latestRideStartSec = initRideTimelineStart;
     const prevCursor = document.body.style.cursor;
     const prevSelect = document.body.style.userSelect;
 
     const onMove = (ev: PointerEvent) => {
-      if (!dragging && Math.abs(ev.clientX - startX) < 4) return;
+      if (!dragging && Math.abs(ev.clientX - startX) < 3) return;
       if (!dragging) {
         dragging = true;
         suppressClickRef.current = true;
-        setDragClipIdx(fromIdx);
+        if (!useFreeTimelineMove) setDragClipIdx(fromIdx);
         setActiveDragKey(`clip:${clipId}`);
         document.body.style.cursor = 'grabbing';
         document.body.style.userSelect = 'none';
@@ -1098,10 +1203,44 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
       const scroller = tracksScrollRef.current;
       const scrollDelta = (scroller?.scrollLeft ?? 0) - initialScrollLeft;
       const totalDxPx = ev.clientX - startX + scrollDelta;
+      const deltaSec = totalDxPx / Math.max(0.05, pxPerSecRef.current);
 
-      // Single-clip V1 drag: Slip source In/Out if trimmed, otherwise slide telemetry rideStartSec!
+      if (useFreeTimelineMove && onMoveClip) {
+        let candidateRideStart = Math.max(0, initRideTimelineStart + deltaSec);
+        const snapStart = snapWithTargets(introDur + candidateRideStart, dragTargets);
+        const snapEnd = snapWithTargets(
+          introDur + candidateRideStart + clipTimelineDur,
+          dragTargets
+        );
+        let guide: number | null = null;
+        if (snapStart.snappedTo !== null) {
+          candidateRideStart = Math.max(0, snapStart.sec - introDur);
+          guide = snapStart.snappedTo;
+        } else if (snapEnd.snappedTo !== null) {
+          candidateRideStart = Math.max(0, snapEnd.sec - introDur - clipTimelineDur);
+          guide = snapEnd.snappedTo;
+        }
+        const quantize = (v: number) =>
+          pxPerSecRef.current >= 240
+            ? Number((Math.round(v * 30) / 30).toFixed(3))
+            : Number(v.toFixed(2));
+        const qStart = quantize(candidateRideStart);
+        latestRideStartSec = qStart;
+        setSnapGuideSec(guide);
+        setLiveDragHud({
+          x: ev.clientX,
+          y: ev.clientY,
+          title: `Move Clip · ${clipName}`,
+          detail: `${formatSmpteTimecode(introDur + qStart)} → ${formatSmpteTimecode(
+            introDur + qStart + clipTimelineDur
+          )}`,
+        });
+        onMoveClip(clipId, qStart, false);
+        return;
+      }
+
+      // Alt+Drag (or fallback single-clip slip): Slip source In/Out or slide rideStartSec
       if (isSingleClip && onSlipClip) {
-        const deltaSec = totalDxPx / Math.max(0.05, pxPerSecRef.current);
         const quantize = (v: number) =>
           pxPerSecRef.current >= 240 ? Number((Math.round(v * 30) / 30).toFixed(3)) : Number(v.toFixed(2));
         if (hasSlipHeadroom) {
@@ -1129,7 +1268,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
         return;
       }
 
-      // Multi-clip V1 drag: visually glide the clip under the mouse cursor + show drop insertion bar!
+      // Fallback reorder
       setDragClipOffsetPx(totalDxPx);
       if (!scroller) return;
       const rect = scroller.getBoundingClientRect();
@@ -1153,7 +1292,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
         title: `Move Clip · ${clipName}`,
         detail:
           target === fromIdx
-            ? `Slot #${fromIdx + 1} (drag left or right to reorder)`
+            ? `Slot #${fromIdx + 1}`
             : `Move from #${fromIdx + 1} → #${target + 1}`,
       });
     };
@@ -1162,7 +1301,9 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
       if (dragging) {
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevSelect;
-        if (!isSingleClip && latestTargetIdx !== fromIdx) {
+        if (useFreeTimelineMove && onMoveClip) {
+          onMoveClip(clipId, latestRideStartSec, true);
+        } else if (!isSingleClip && latestTargetIdx !== fromIdx) {
           onReorderClips(fromIdx, latestTargetIdx);
         }
         window.requestAnimationFrame(() => {
@@ -1174,6 +1315,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
       setDragClipOffsetPx(0);
       setActiveDragKey(null);
       setLiveDragHud(null);
+      setSnapGuideSec(null);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -1184,13 +1326,118 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Edge-trim duration helper for V1 Intro, MVR, and Outro cards
+  // Drag-to-Move horizontally for MVR Card and Outro Card (can leave black space or snap flush to clips!)
+  const startCardMove = (
+    e: React.MouseEvent,
+    cardKind: 'mvr' | 'outro',
+    initialStartSec: number,
+    durationSec: number
+  ) => {
+    if (e.button !== 0) return;
+    if (project.trackMeta.v1Locked || !onMoveCard) return;
+    if (activeTool === 'razor' || activeTool === 'zoom' || activeTool === 'hand') return;
+
+    e.stopPropagation();
+    e.preventDefault();
+
+    const startX = e.clientX;
+    const initialScrollLeft = tracksScrollRef.current?.scrollLeft ?? 0;
+
+    // Build snap targets excluding this card's own initial start/end edges
+    const dragTargetsSet = new Set<number>([0, playheadSec, introDur]);
+    placements.forEach((p) => {
+      dragTargetsSet.add(introDur + p.timelineStartSec);
+      dragTargetsSet.add(introDur + p.timelineEndSec);
+    });
+    if (cardKind === 'mvr' && outroDur > 0) {
+      dragTargetsSet.add(outroStartSec);
+      dragTargetsSet.add(outroEndSec);
+    } else if (cardKind === 'outro' && mvrDur > 0) {
+      dragTargetsSet.add(mvrStartSec);
+      dragTargetsSet.add(mvrEndSec);
+    }
+    if (inOutRange?.inSec !== null && inOutRange?.inSec !== undefined) dragTargetsSet.add(inOutRange.inSec);
+    if (inOutRange?.outSec !== null && inOutRange?.outSec !== undefined) dragTargetsSet.add(inOutRange.outSec);
+    (project.customLapMarkersSec ?? []).forEach((m) => dragTargetsSet.add(introDur + m));
+    (project.beatSync?.dropTimesSec ?? []).forEach((b) => dragTargetsSet.add(introDur + b));
+    const dragTargets = Array.from(dragTargetsSet);
+
+    let moved = false;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    const label = cardKind === 'mvr' ? 'MVR Card' : 'Outro Card';
+
+    const onMove = (ev: PointerEvent) => {
+      if (!moved && Math.abs(ev.clientX - startX) < 3) return;
+      if (!moved) {
+        moved = true;
+        suppressClickRef.current = true;
+        setActiveDragKey(`card:${cardKind}`);
+        document.body.style.cursor = 'grabbing';
+        document.body.style.userSelect = 'none';
+      }
+
+      autoScrollWhileDragging(ev.clientX);
+      const scrollDelta = (tracksScrollRef.current?.scrollLeft ?? 0) - initialScrollLeft;
+      const deltaSec = (ev.clientX - startX + scrollDelta) / Math.max(0.05, pxPerSecRef.current);
+
+      let candidateStart = Math.max(0, initialStartSec + deltaSec);
+      const snapStart = snapWithTargets(candidateStart, dragTargets);
+      const snapEnd = snapWithTargets(candidateStart + durationSec, dragTargets);
+      let guide: number | null = null;
+      if (snapStart.snappedTo !== null) {
+        candidateStart = Math.max(0, snapStart.sec);
+        guide = snapStart.snappedTo;
+      } else if (snapEnd.snappedTo !== null) {
+        candidateStart = Math.max(0, snapEnd.sec - durationSec);
+        guide = snapEnd.snappedTo;
+      }
+
+      const quantize = (v: number) =>
+        pxPerSecRef.current >= 240
+          ? Number((Math.round(v * 30) / 30).toFixed(3))
+          : Number(v.toFixed(2));
+      const nextStart = quantize(candidateStart);
+      setSnapGuideSec(guide);
+      setLiveDragHud({
+        x: ev.clientX,
+        y: ev.clientY,
+        title: `Move · ${label}`,
+        detail: `${formatSmpteTimecode(nextStart)} → ${formatSmpteTimecode(nextStart + durationSec)}`,
+      });
+      onMoveCard(cardKind, nextStart);
+    };
+
+    const onUp = () => {
+      if (moved) {
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.requestAnimationFrame(() => {
+          suppressClickRef.current = false;
+        });
+      }
+      setActiveDragKey(null);
+      setLiveDragHud(null);
+      setSnapGuideSec(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  // Edge-trim duration helper for V1 Intro (right edge), MVR (left & right), and Outro (left & right)
   const startCardDurationTrim = (
     e: React.MouseEvent,
     cardKind: 'intro' | 'mvr' | 'outro',
     initialDurSec: number,
     minDurSec: number,
-    maxDurSec: number
+    maxDurSec: number,
+    edge: 'left' | 'right' = 'right',
+    initialStartSec = 0
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -1198,6 +1445,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
     if (project.trackMeta.v1Locked) return;
 
     const startX = e.clientX;
+    const initialScrollLeft = tracksScrollRef.current?.scrollLeft ?? 0;
     const prevCursor = document.body.style.cursor;
     const prevSelect = document.body.style.userSelect;
     document.body.style.cursor = 'ew-resize';
@@ -1207,16 +1455,48 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
 
     const titleMap = {
       intro: 'Intro Duration',
-      mvr: 'MVR Card Duration',
-      outro: 'Outro Duration',
+      mvr: edge === 'left' ? 'Trim Start · MVR Card' : 'Trim End · MVR Card',
+      outro: edge === 'left' ? 'Trim Start · Outro Card' : 'Trim End · Outro Card',
     };
 
     const onMove = (ev: PointerEvent) => {
       autoScrollWhileDragging(ev.clientX);
-      const deltaSec = (ev.clientX - startX) / Math.max(0.05, pxPerSecRef.current);
+      const scrollDelta = (tracksScrollRef.current?.scrollLeft ?? 0) - initialScrollLeft;
+      const deltaSec = (ev.clientX - startX + scrollDelta) / Math.max(0.05, pxPerSecRef.current);
+
+      if (edge === 'left' && cardKind !== 'intro' && onMoveCard) {
+        const endSec = initialStartSec + initialDurSec;
+        const minStart = Math.max(0, endSec - maxDurSec);
+        const maxStart = Math.max(0, endSec - minDurSec);
+        const rawStart = Math.max(minStart, Math.min(maxStart, initialStartSec + deltaSec));
+        const snapped = applySnapWithGuide(rawStart);
+        const nextStart = Number(
+          Math.max(minStart, Math.min(maxStart, snapped.sec)).toFixed(2)
+        );
+        const nextDur = Number(
+          Math.max(minDurSec, Math.min(maxDurSec, endSec - nextStart)).toFixed(1)
+        );
+        setSnapGuideSec(snapped.snappedTo);
+        onMoveCard(cardKind, nextStart, nextDur);
+        const diff = nextDur - initialDurSec;
+        setLiveDragHud({
+          x: ev.clientX,
+          y: ev.clientY,
+          title: titleMap[cardKind],
+          detail: `${nextDur.toFixed(1)}s (${diff >= 0 ? '+' : ''}${diff.toFixed(1)}s)`,
+        });
+        return;
+      }
+
+      const rawDur = Math.max(minDurSec, Math.min(maxDurSec, initialDurSec + deltaSec));
+      const snappedEnd = applySnapWithGuide(initialStartSec + rawDur);
       const nextDur = Number(
-        Math.max(minDurSec, Math.min(maxDurSec, initialDurSec + deltaSec)).toFixed(1)
+        Math.max(
+          minDurSec,
+          Math.min(maxDurSec, snappedEnd.sec - initialStartSec)
+        ).toFixed(1)
       );
+      setSnapGuideSec(snappedEnd.snappedTo);
       if (cardKind === 'intro') onResizeIntroDuration?.(nextDur);
       else if (cardKind === 'mvr') onResizeMvrDuration?.(nextDur);
       else onResizeOutroDuration?.(nextDur);
@@ -1235,6 +1515,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
       document.body.style.userSelect = prevSelect;
       setActiveDragKey(null);
       setLiveDragHud(null);
+      setSnapGuideSec(null);
       window.requestAnimationFrame(() => {
         suppressClickRef.current = false;
       });
@@ -3548,8 +3829,46 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               </div>
             )}
 
-            {/* TRACK V1: INTRO + PREMIERE PRO VIDEO CLIPS + TRANSITION BOWTIES + MVR + OUTRO */}
+            {/* TRACK V1: INTRO + BLACK-SPACE GAPS + VIDEO CLIPS + TRANSITION BOWTIES + MOVABLE MVR + OUTRO */}
             <div className="relative h-[52px] select-none border-b-[2px] border-[#3C3C46] bg-[#1A1A1F]">
+              {/* Black-Space Gap Indicators with 1-Click Close Gap */}
+              {v1Gaps.map((gap, gIdx) => {
+                const gLeft = gap.startSec * pxPerSec;
+                const gWidth = Math.max(6, gap.durSec * pxPerSec);
+                return (
+                  <div
+                    key={`v1gap-${gIdx}-${gap.startSec}`}
+                    style={{
+                      left: `${gLeft}px`,
+                      width: `${gWidth}px`,
+                      backgroundImage:
+                        'repeating-linear-gradient(-45deg, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0.03) 4px, rgba(0,0,0,0.55) 4px, rgba(0,0,0,0.55) 10px)',
+                    }}
+                    title={`Black Space (${gap.durSec.toFixed(1)}s) — Drag clips/cards here to close, or click Close Gap`}
+                    className="group/gap absolute top-[3px] bottom-[3px] z-0 flex flex-col items-center justify-center overflow-hidden rounded-[2px] border border-dashed border-white/15 bg-[#08090C]/90 px-1"
+                  >
+                    {gWidth >= 46 && (
+                      <span className="pointer-events-none truncate font-mono-tabular text-[8px] font-semibold tracking-wider text-slate-500 group-hover/gap:hidden">
+                        BLACK {gap.durSec.toFixed(1)}s
+                      </span>
+                    )}
+                    {onCloseV1Gap && !project.trackMeta.v1Locked && gWidth >= 32 && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCloseV1Gap(gap.startSec, gap.endSec);
+                        }}
+                        className="hidden items-center gap-0.5 rounded bg-slate-800/95 px-1.5 py-0.5 font-mono-tabular text-[8px] font-semibold text-slate-200 ring-1 ring-white/20 hover:bg-[#2563EB] hover:text-white group-hover/gap:flex"
+                      >
+                        {gWidth >= 68 ? 'Close Gap' : 'Close'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
               {introDur > 0 && (
                 <div
                   onClick={() => {
@@ -3558,7 +3877,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   }}
                   title={`Intro Slate (${introDur}s) — drag right edge to resize duration`}
                   style={{ left: '0px', width: `${Math.max(16, introDur * pxPerSec)}px` }}
-                  className={`group absolute top-[3px] bottom-[3px] flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-bold text-sky-100 transition-colors ${
+                  className={`group absolute top-[3px] bottom-[3px] z-10 flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-bold text-sky-100 transition-colors ${
                     activeDragKey === 'card:intro'
                       ? 'z-30 border-white bg-[#1D64AE] ring-2 ring-white/75'
                       : 'border-sky-400/70 bg-[#144374] hover:bg-[#1B5591]'
@@ -3567,7 +3886,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   <span className="truncate pr-1">INTRO {introDur}s</span>
                   {onResizeIntroDuration && !project.trackMeta.v1Locked && (
                     <div
-                      onMouseDown={(e) => startCardDurationTrim(e, 'intro', introDur, 2, 15)}
+                      onMouseDown={(e) => startCardDurationTrim(e, 'intro', introDur, 2, 15, 'right', 0)}
                       onClick={(e) => e.stopPropagation()}
                       title="Drag right edge to shorten or extend Intro duration"
                       className="absolute top-0 bottom-0 right-0 z-20 flex w-3 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
@@ -3582,7 +3901,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 const left = (introDur + p.timelineStartSec) * pxPerSec;
                 const width = Math.max(12, p.timelineDurationSec * pxPerSec);
                 const isSel = selection?.kind === 'clip' && selection.id === p.clip.id;
-                const isBeingDragged = dragClipIdx === idx;
+                const isBeingDragged = dragClipIdx === idx || activeDragKey === `clip:${p.clip.id}`;
                 const isDropReorder =
                   dropClipIdx === idx && dragClipIdx !== null && dragClipIdx !== idx;
                 const handleW = width < 36 ? 'w-2' : 'w-3';
@@ -3596,7 +3915,10 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 const transMeta =
                   TRANSITION_OPTIONS.find((t) => t.id === p.clip.transitionOut) ??
                   TRANSITION_OPTIONS[0];
-                const hasNextClip = idx < placements.length - 1;
+                const nextPlacement = idx < placements.length - 1 ? placements[idx + 1] : null;
+                const hasNextClip =
+                  Boolean(nextPlacement) &&
+                  Math.abs((nextPlacement?.timelineStartSec ?? 0) - p.timelineEndSec) <= 0.15;
                 const isCutHovered = hoverCutClipId === p.clip.id;
 
                 const transDur = p.clip.transitionDurationSec;
@@ -3658,7 +3980,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                             ? `translateX(${dragClipOffsetPx}px)`
                             : undefined,
                       }}
-                      className={`group absolute top-[3px] bottom-[3px] flex flex-col justify-between overflow-hidden rounded-[2px] border transition-colors ${
+                      className={`group absolute top-[3px] bottom-[3px] z-10 flex flex-col justify-between overflow-hidden rounded-[2px] border transition-colors ${
                         isBeingDragged
                           ? 'z-40 cursor-grabbing border-white bg-[#4473B5] opacity-95 ring-2 ring-[#3892F3] shadow-2xl'
                           : isDropReorder
@@ -3897,31 +4219,46 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
 
               {mvrDur > 0 && (
                 <div
+                  onMouseDown={(e) => startCardMove(e, 'mvr', mvrStartSec, mvrDur)}
                   onClick={() => {
                     if (suppressClickRef.current) return;
                     onSelect({ kind: 'mvr' });
-                    onSeek(introDur + totalDurationSec + mvrDur * 0.5);
+                    onSeek(mvrStartSec + mvrDur * 0.5);
                   }}
-                  title={`MVR Card (${mvrDur}s) — drag right edge to resize duration`}
+                  title={`MVR Card (${mvrDur}s) — drag to move anywhere on timeline, or drag left/right edges to resize`}
                   style={{
-                    left: `${(introDur + totalDurationSec) * pxPerSec}px`,
-                    width: `${Math.max(16, mvrDur * pxPerSec)}px`,
+                    left: `${mvrStartSec * pxPerSec}px`,
+                    width: `${Math.max(18, mvrDur * pxPerSec)}px`,
                   }}
-                  className={`group absolute top-[3px] bottom-[3px] flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-semibold transition-colors ${
+                  className={`group absolute top-[3px] bottom-[3px] z-10 flex items-center justify-center overflow-hidden rounded-[2px] border px-2 font-mono-tabular text-[9px] font-semibold transition-colors ${
                     activeDragKey === 'card:mvr'
-                      ? 'z-30 border-white bg-[#D97706] text-white ring-2 ring-white/75'
+                      ? 'z-40 cursor-grabbing border-white bg-[#D97706] text-white ring-2 ring-white/80 shadow-xl'
                       : selection?.kind === 'mvr'
-                      ? 'border-white ring-1 ring-white bg-[#B45309] text-white'
-                      : 'border-[#F59E0B]/70 bg-[#784414] text-amber-100 hover:bg-[#925318]'
+                      ? 'cursor-grab active:cursor-grabbing border-white ring-1 ring-white bg-[#B45309] text-white'
+                      : 'cursor-grab active:cursor-grabbing border-[#F59E0B]/70 bg-[#784414] text-amber-100 hover:bg-[#925318]'
                   }`}
                 >
-                  <span className="truncate pr-1">MVR {mvrDur}s</span>
+                  {onMoveCard && !project.trackMeta.v1Locked && (
+                    <div
+                      onMouseDown={(e) =>
+                        startCardDurationTrim(e, 'mvr', mvrDur, 1.5, 15, 'left', mvrStartSec)
+                      }
+                      onClick={(e) => e.stopPropagation()}
+                      title="Drag left edge to trim MVR start & duration"
+                      className="absolute top-0 bottom-0 left-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
+                    >
+                      <span className="h-4 w-[2px] rounded-full bg-white/45 group-hover:bg-white" />
+                    </div>
+                  )}
+                  <span className="truncate px-0.5">MVR {mvrDur}s</span>
                   {onResizeMvrDuration && !project.trackMeta.v1Locked && (
                     <div
-                      onMouseDown={(e) => startCardDurationTrim(e, 'mvr', mvrDur, 1.5, 12)}
+                      onMouseDown={(e) =>
+                        startCardDurationTrim(e, 'mvr', mvrDur, 1.5, 15, 'right', mvrStartSec)
+                      }
                       onClick={(e) => e.stopPropagation()}
                       title="Drag right edge to shorten or extend MVR duration"
-                      className="absolute top-0 bottom-0 right-0 z-20 flex w-3 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
+                      className="absolute top-0 bottom-0 right-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
                     >
                       <span className="h-4 w-[2px] rounded-full bg-white/45 group-hover:bg-white" />
                     </div>
@@ -3931,31 +4268,46 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
 
               {outroDur > 0 && (
                 <div
+                  onMouseDown={(e) => startCardMove(e, 'outro', outroStartSec, outroDur)}
                   onClick={() => {
                     if (suppressClickRef.current) return;
                     onSelect({ kind: 'outro' });
-                    onSeek(introDur + totalDurationSec + mvrDur + outroDur * 0.55);
+                    onSeek(outroStartSec + outroDur * 0.55);
                   }}
-                  title={`Outro Card (${outroDur}s) — drag right edge to resize duration`}
+                  title={`Outro Card (${outroDur}s) — drag to move anywhere on timeline, or drag left/right edges to resize`}
                   style={{
-                    left: `${(introDur + totalDurationSec + mvrDur) * pxPerSec}px`,
-                    width: `${Math.max(16, outroDur * pxPerSec)}px`,
+                    left: `${outroStartSec * pxPerSec}px`,
+                    width: `${Math.max(18, outroDur * pxPerSec)}px`,
                   }}
-                  className={`group absolute top-[3px] bottom-[3px] flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-semibold transition-colors ${
+                  className={`group absolute top-[3px] bottom-[3px] z-10 flex items-center justify-center overflow-hidden rounded-[2px] border px-2 font-mono-tabular text-[9px] font-semibold transition-colors ${
                     activeDragKey === 'card:outro'
-                      ? 'z-30 border-white bg-[#14B8A6] text-white ring-2 ring-white/75'
+                      ? 'z-40 cursor-grabbing border-white bg-[#14B8A6] text-white ring-2 ring-white/80 shadow-xl'
                       : selection?.kind === 'outro'
-                      ? 'border-white ring-1 ring-white bg-[#0F766E] text-white'
-                      : 'border-emerald-400/55 bg-[#1B5C4B] text-emerald-100 hover:bg-[#22715D]'
+                      ? 'cursor-grab active:cursor-grabbing border-white ring-1 ring-white bg-[#0F766E] text-white'
+                      : 'cursor-grab active:cursor-grabbing border-emerald-400/55 bg-[#1B5C4B] text-emerald-100 hover:bg-[#22715D]'
                   }`}
                 >
-                  <span className="truncate pr-1">OUTRO {outroDur}s</span>
+                  {onMoveCard && !project.trackMeta.v1Locked && (
+                    <div
+                      onMouseDown={(e) =>
+                        startCardDurationTrim(e, 'outro', outroDur, 1.5, 15, 'left', outroStartSec)
+                      }
+                      onClick={(e) => e.stopPropagation()}
+                      title="Drag left edge to trim Outro start & duration"
+                      className="absolute top-0 bottom-0 left-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
+                    >
+                      <span className="h-4 w-[2px] rounded-full bg-white/45 group-hover:bg-white" />
+                    </div>
+                  )}
+                  <span className="truncate px-0.5">OUTRO {outroDur}s</span>
                   {onResizeOutroDuration && !project.trackMeta.v1Locked && (
                     <div
-                      onMouseDown={(e) => startCardDurationTrim(e, 'outro', outroDur, 1.5, 12)}
+                      onMouseDown={(e) =>
+                        startCardDurationTrim(e, 'outro', outroDur, 1.5, 15, 'right', outroStartSec)
+                      }
                       onClick={(e) => e.stopPropagation()}
                       title="Drag right edge to shorten or extend Outro duration"
-                      className="absolute top-0 bottom-0 right-0 z-20 flex w-3 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
+                      className="absolute top-0 bottom-0 right-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center bg-white/0 hover:bg-white/35 transition-colors"
                     >
                       <span className="h-4 w-[2px] rounded-full bg-white/45 group-hover:bg-white" />
                     </div>
@@ -3964,43 +4316,54 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
               )}
             </div>
 
-            {/* TRACK A1: PREMIERE PRO CAMERA AUDIO + WAVEFORM */}
+            {/* TRACK A1: PREMIERE PRO CAMERA AUDIO + WAVEFORM (SYNCED TO EACH V1 CLIP SO BLACK GAPS ARE SILENT) */}
             <div className="relative h-8 border-b border-[#28282E] bg-[#17181B]">
-              <div
-                style={{
-                  left: `${introOffsetPx}px`,
-                  width: `${Math.max(10, totalDurationSec * pxPerSec)}px`,
-                }}
-                className={`relative top-[3px] h-[26px] overflow-hidden rounded-[2px] border ${
-                  project.audio.a1Muted
-                    ? 'border-white/10 bg-[#22252A] opacity-40'
-                    : 'border-[#339382]/55 bg-[#1A584E]'
-                }`}
-              >
-                <div className="pointer-events-none absolute inset-0 flex items-center gap-[2px] px-1 opacity-55">
-                  {Array.from({
-                    length: Math.min(240, Math.max(12, Math.floor((totalDurationSec * pxPerSec) / 5))),
-                  }).map((_, i) => (
-                    <span
-                      key={i}
-                      className="w-[2px] shrink-0 rounded-full bg-[#6EE7B7]"
-                      style={{
-                        height: `${18 + Math.abs(Math.sin(i * 0.63) * Math.cos(i * 0.21)) * 78}%`,
-                      }}
+              {placements.map((p, idx) => {
+                const aLeft = (introDur + p.timelineStartSec) * pxPerSec;
+                const aWidth = Math.max(10, p.timelineDurationSec * pxPerSec - 1);
+                return (
+                  <div
+                    key={`a1-${p.clip.id}`}
+                    style={{
+                      left: `${aLeft}px`,
+                      width: `${aWidth}px`,
+                    }}
+                    className={`absolute top-[3px] h-[26px] overflow-hidden rounded-[2px] border ${
+                      project.audio.a1Muted
+                        ? 'border-white/10 bg-[#22252A] opacity-40'
+                        : 'border-[#339382]/55 bg-[#1A584E]'
+                    }`}
+                  >
+                    <div className="pointer-events-none absolute inset-0 flex items-center gap-[2px] px-1 opacity-55">
+                      {Array.from({
+                        length: Math.min(180, Math.max(6, Math.floor(aWidth / 5))),
+                      }).map((_, i) => (
+                        <span
+                          key={i}
+                          className="w-[2px] shrink-0 rounded-full bg-[#6EE7B7]"
+                          style={{
+                            height: `${18 + Math.abs(Math.sin((i + idx * 17) * 0.63) * Math.cos((i + idx * 7) * 0.21)) * 78}%`,
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <div
+                      className="pointer-events-none absolute inset-x-0 h-[1px] bg-white/60"
+                      style={{ top: `${Math.round((1 - project.audio.a1Volume * 0.8) * 100)}%` }}
                     />
-                  ))}
-                </div>
-                <div
-                  className="pointer-events-none absolute inset-x-0 h-[1px] bg-white/60"
-                  style={{ top: `${Math.round((1 - project.audio.a1Volume * 0.8) * 100)}%` }}
-                />
-                <div className="relative z-10 flex h-full items-center px-2">
-                  <span className="flex items-center gap-1 rounded-[2px] bg-black/35 px-1.5 py-0.5 text-[9px] font-medium text-[#D1FAE5]">
-                    <Wind className="h-2.5 w-2.5" />
-                    Camera Audio · Wind: {project.audio.windNoiseReducer.toUpperCase()}
-                  </span>
-                </div>
-              </div>
+                    {aWidth >= 85 && (
+                      <div className="relative z-10 flex h-full items-center px-2">
+                        <span className="flex items-center gap-1 truncate rounded-[2px] bg-black/35 px-1.5 py-0.5 text-[9px] font-medium text-[#D1FAE5]">
+                          <Wind className="h-2.5 w-2.5 shrink-0" />
+                          {idx === 0
+                            ? `Camera Audio · Wind: ${project.audio.windNoiseReducer.toUpperCase()}`
+                            : p.clip.name}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             {/* TRACK A2: MOVABLE & TRIMMABLE MUSIC TRACK + STACKED EXTRA AUDIO LAYERS */}

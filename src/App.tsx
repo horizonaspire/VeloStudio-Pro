@@ -5124,14 +5124,6 @@ export default function App() {
               v3Visible: project.trackMeta.v3Visible,
             });
           }
-              ctx,
-              width: w,
-              height: h,
-              timelineSec: vidTime,
-              graphics: project.graphicOverlays,
-              v3Visible: project.trackMeta.v3Visible,
-            });
-          }
         }
 
         setExportProgress((f + 1) / totalFrames);
