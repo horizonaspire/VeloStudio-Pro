@@ -26,8 +26,18 @@ import {
   Users,
   Megaphone,
   Play,
+  Pause,
+  Check,
+  Copy,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
+import JSZip from 'jszip';
 import { HUD_STYLES, MAP_LAYERS } from '../data/hudCatalog';
+import {
+  WEEKEND_RIDE_MUSIC_PACK,
+  type RoyaltyFreeTrack,
+} from '../data/weekendRideMusic';
 import {
   FT_BLUE,
   FT_GOLD,
@@ -74,6 +84,10 @@ interface LeftDockProps {
   onAutoSyncByClock: () => void;
   onImportTelemetryFile: (file: File, isGhost: boolean) => void;
   onImportMusicFile: (file: File) => void;
+  onImportMusicFiles?: (files: FileList | File[]) => void;
+  onLoadBundledMusic?: (track: RoyaltyFreeTrack) => void;
+  onRemoveMusicTrack?: (target: 'primary' | string) => void;
+  onToggleMusicTrackMute?: (target: 'primary' | string) => void;
   onJumpToHighlight: (rideTimeSec: number) => void;
   onBuildHighlightReel: () => void;
   onRelinkClipFile: (clipId: string, file: File) => void;
@@ -476,6 +490,10 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   onAutoSyncByClock,
   onImportTelemetryFile,
   onImportMusicFile,
+  onImportMusicFiles,
+  onLoadBundledMusic,
+  onRemoveMusicTrack,
+  onToggleMusicTrackMute,
   onJumpToHighlight,
   onBuildHighlightReel,
   onRelinkClipFile,
@@ -542,10 +560,113 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   const [videoUrlInput, setVideoUrlInput] = useState('');
   const [sessionTitleDraft, setSessionTitleDraft] = useState(project.name);
   const [bpmDraft, setBpmDraft] = useState<string>(String(project.beatSync?.bpm ?? 124));
+  const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
+  const [copiedCreditId, setCopiedCreditId] = useState<string | null>(null);
+  const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
+  const [packDownloadStatus, setPackDownloadStatus] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   React.useEffect(() => {
     setSessionTitleDraft(project.name);
   }, [project.name]);
+
+  React.useEffect(() => {
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  const toggleTrackPreview = (track: RoyaltyFreeTrack) => {
+    if (previewingTrackId === track.id) {
+      previewAudioRef.current?.pause();
+      setPreviewingTrackId(null);
+      return;
+    }
+    if (!previewAudioRef.current) {
+      previewAudioRef.current = new Audio();
+      previewAudioRef.current.onended = () => setPreviewingTrackId(null);
+    }
+    previewAudioRef.current.pause();
+    previewAudioRef.current.src = track.url;
+    previewAudioRef.current.currentTime = 0;
+    previewAudioRef.current.play().catch(() => {});
+    setPreviewingTrackId(track.id);
+  };
+
+  const triggerBlobDownload = (blob: Blob, fileName: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+  };
+
+  const handleDownloadSingleTrack = async (track: RoyaltyFreeTrack) => {
+    if (downloadingTrackId) return;
+    setDownloadingTrackId(track.id);
+    try {
+      const res = await fetch(track.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      triggerBlobDownload(blob, track.fileName);
+    } catch {
+      const a = document.createElement('a');
+      a.href = track.url;
+      a.download = track.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setDownloadingTrackId(null);
+    }
+  };
+
+  const handleDownloadAllTracksZip = async () => {
+    if (packDownloadStatus && packDownloadStatus.startsWith('Packing')) return;
+    try {
+      const zip = new JSZip();
+      const folder = zip.folder('VeloStudio-Viral-Weekend-Ride-10-Pack');
+      const total = WEEKEND_RIDE_MUSIC_PACK.length;
+      const tracklistLines: string[] = [
+        'VeloStudio Pro — Viral Weekend Ride Music Pack (10 Royalty-Free MP3s)',
+        'License: Mixkit Stock Music Free License (https://mixkit.co/license/#musicFree)',
+        'Safe for YouTube, Instagram Reels, TikTok, Strava & Commercial Edits — No Attribution Required.',
+        '',
+        'TRACKLIST:',
+      ];
+
+      for (let i = 0; i < total; i++) {
+        const track = WEEKEND_RIDE_MUSIC_PACK[i];
+        setPackDownloadStatus(`Packing ${i + 1}/${total}...`);
+        const res = await fetch(track.url);
+        if (!res.ok) throw new Error(`Failed to fetch ${track.title}`);
+        const arrayBuf = await res.arrayBuffer();
+        folder?.file(track.fileName, arrayBuf, { compression: 'STORE' });
+        tracklistLines.push(
+          `${String(i + 1).padStart(2, '0')}. ${track.title} (${track.genre} · ${track.bpm} BPM · ${track.durationLabel}) — ${track.vibe} | ${track.creditText}`
+        );
+      }
+
+      folder?.file('README-TRACKLIST-AND-LICENSE.txt', tracklistLines.join('\n'));
+      setPackDownloadStatus('Building ZIP...');
+      const zipBlob = await zip.generateAsync({
+        type: 'blob',
+        compression: 'STORE',
+      });
+      triggerBlobDownload(zipBlob, 'VeloStudio-Viral-Weekend-Ride-10-Pack.zip');
+      setPackDownloadStatus('Saved 10 MP3s (.zip)!');
+      window.setTimeout(() => setPackDownloadStatus(null), 3500);
+    } catch {
+      setPackDownloadStatus('Download failed — try individual MP3s');
+      window.setTimeout(() => setPackDownloadStatus(null), 3500);
+    }
+  };
 
   const videoInputRef = useRef<HTMLInputElement>(null);
   const binVideoInputRef = useRef<HTMLInputElement>(null);
@@ -649,10 +770,17 @@ export const LeftDock: React.FC<LeftDockProps> = ({
         ref={musicInputRef}
         type="file"
         accept="audio/*"
+        multiple
         className="hidden"
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) onImportMusicFile(f);
+          const files = e.target.files;
+          if (files && files.length > 0) {
+            if (onImportMusicFiles) {
+              onImportMusicFiles(files);
+            } else {
+              Array.from(files).forEach((f) => onImportMusicFile(f));
+            }
+          }
           e.target.value = '';
         }}
       />
@@ -733,9 +861,10 @@ export const LeftDock: React.FC<LeftDockProps> = ({
               <button
                 onClick={() => musicInputRef.current?.click()}
                 className="flex items-center justify-center gap-1.5 rounded-md border border-white/10 bg-[#20242B] px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-white/25 hover:bg-[#252A33] transition-colors whitespace-nowrap"
+                title="Select one or multiple MP3/WAV/M4A music files to add to Track A2+"
               >
                 <Music className="h-3.5 w-3.5 text-sky-400" />
-                Music (A2)
+                + Music (Multi)
               </button>
               <button
                 onClick={() => rearCamInputRef.current?.click()}
@@ -1001,6 +1130,276 @@ export const LeftDock: React.FC<LeftDockProps> = ({
               <Sparkles className="h-3.5 w-3.5 text-[#F59E0B]" />
               1-Click Viral Highlight Reel
             </button>
+          </section>
+
+          <div className="border-t border-white/[0.07]" />
+
+          {/* Active Music Tracks on Timeline (Multi-Track Audio Manager) */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                <Music className="h-3.5 w-3.5 text-teal-400" />
+                Music Tracks on Timeline
+              </h2>
+              <button
+                type="button"
+                onClick={() => musicInputRef.current?.click()}
+                className="flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 transition-colors"
+                title="Select one or multiple audio files to append to the timeline"
+              >
+                <Plus className="h-3 w-3" />
+                Add Music Files
+              </button>
+            </div>
+            {!project.audio.musicUrl && (project.extraAudioClips ?? []).length === 0 ? (
+              <div className="rounded-md border border-dashed border-white/10 bg-[#14171D] px-2.5 py-2 text-[10.5px] text-slate-400">
+                No music added yet. Click <span className="font-semibold text-sky-300">Add Music Files</span> to pick multiple MP3/WAV songs at once, or add tracks from the pack below.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {project.audio.musicUrl && (
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-teal-500/35 bg-[#14171D] px-2 py-1.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-teal-500/20 px-1 py-0.2 font-mono-tabular text-[9px] font-bold text-teal-300">
+                          A2
+                        </span>
+                        <span className="truncate text-[11px] font-medium text-slate-100">
+                          {project.audio.musicName ?? 'Primary Music'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono-tabular text-[9.5px] text-slate-400">
+                        {(project.audio.musicStartSec ?? 0).toFixed(1)}s →{' '}
+                        {project.audio.musicEndSec !== undefined
+                          ? `${project.audio.musicEndSec.toFixed(1)}s`
+                          : 'End'}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onToggleMusicTrackMute?.('primary')}
+                        title={project.audio.a2Muted ? 'Unmute Track A2' : 'Mute Track A2'}
+                        className="rounded border border-white/10 bg-[#1D222B] p-1 text-slate-300 hover:border-white/25 hover:text-white"
+                      >
+                        {project.audio.a2Muted ? (
+                          <VolumeX className="h-3 w-3 text-rose-400" />
+                        ) : (
+                          <Volume2 className="h-3 w-3 text-teal-300" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveMusicTrack?.('primary')}
+                        title="Remove primary music track"
+                        className="rounded border border-white/10 bg-[#1D222B] p-1 text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {(project.extraAudioClips ?? []).map((ea, idx) => (
+                  <div
+                    key={ea.id}
+                    className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#14171D] px-2 py-1.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-sky-500/20 px-1 py-0.2 font-mono-tabular text-[9px] font-bold text-sky-300">
+                          A{ea.lane + 3}
+                        </span>
+                        <span className="truncate text-[11px] font-medium text-slate-100">
+                          {ea.name || `Music Track ${idx + 2}`}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono-tabular text-[9.5px] text-slate-400">
+                        {ea.startTimeSec.toFixed(1)}s → {ea.endTimeSec.toFixed(1)}s ·{' '}
+                        {Math.round(ea.volume * 100)}%
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onToggleMusicTrackMute?.(ea.id)}
+                        title={ea.muted ? 'Unmute track' : 'Mute track'}
+                        className="rounded border border-white/10 bg-[#1D222B] p-1 text-slate-300 hover:border-white/25 hover:text-white"
+                      >
+                        {ea.muted ? (
+                          <VolumeX className="h-3 w-3 text-rose-400" />
+                        ) : (
+                          <Volume2 className="h-3 w-3 text-sky-300" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveMusicTrack?.(ea.id)}
+                        title="Remove music track"
+                        className="rounded border border-white/10 bg-[#1D222B] p-1 text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                <p className="text-[9.5px] text-slate-500">
+                  Drag any music bar left/right on Track A2+ in the timeline to adjust timing or overlap tracks.
+                </p>
+              </div>
+            )}
+          </section>
+
+          <div className="border-t border-white/[0.07]" />
+
+          {/* Viral Royalty-Free Weekend Ride Music Pack (10 MP3s — Local Download + Track A2) */}
+          <section className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                <Music className="h-3.5 w-3.5 text-sky-400" />
+                Viral Weekend Ride Pack
+              </h2>
+              <span className="font-mono-tabular text-[10px] text-emerald-400">
+                {WEEKEND_RIDE_MUSIC_PACK.length} MP3s · Copyright-Safe
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadAllTracksZip}
+              disabled={Boolean(packDownloadStatus && (packDownloadStatus.startsWith('Packing') || packDownloadStatus.startsWith('Building')))}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-2 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-70 transition-colors"
+            >
+              {packDownloadStatus &&
+              (packDownloadStatus.startsWith('Packing') ||
+                packDownloadStatus.startsWith('Building')) ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-emerald-300" />
+              )}
+              {packDownloadStatus ?? `Download All ${WEEKEND_RIDE_MUSIC_PACK.length} MP3s to Computer (.zip)`}
+            </button>
+
+            <div className="space-y-1.5">
+              {WEEKEND_RIDE_MUSIC_PACK.map((track, idx) => {
+                const isPreviewing = previewingTrackId === track.id;
+                const isOnTimeline =
+                  project.audio.musicUrl === track.url ||
+                  (project.extraAudioClips ?? []).some((ea) => ea.audioUrl === track.url);
+                const hasAnyMusic =
+                  Boolean(project.audio.musicUrl) || (project.extraAudioClips ?? []).length > 0;
+                const isCopied = copiedCreditId === track.id;
+                const isDownloadingOne = downloadingTrackId === track.id;
+                return (
+                  <div
+                    key={track.id}
+                    className={`rounded-md border p-2 transition-colors ${
+                      isOnTimeline
+                        ? 'border-sky-400/60 bg-sky-500/10'
+                        : 'border-white/[0.08] bg-[#14171D] hover:border-white/15'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => toggleTrackPreview(track)}
+                        title={isPreviewing ? 'Stop preview' : `Preview ${track.title}`}
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                          isPreviewing
+                            ? 'border-sky-400 bg-sky-500 text-white'
+                            : 'border-white/12 bg-[#1D222B] text-slate-200 hover:border-sky-400/60 hover:text-white'
+                        }`}
+                      >
+                        {isPreviewing ? (
+                          <Pause className="h-3 w-3" />
+                        ) : (
+                          <Play className="h-3 w-3 ml-0.5" />
+                        )}
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-[11px] font-semibold text-slate-100">
+                            {idx + 1}. {track.title}
+                          </span>
+                          <span className="shrink-0 font-mono-tabular text-[9.5px] text-slate-400">
+                            {track.genre} · {track.durationLabel}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                          <span className="text-amber-300/90 font-medium">{track.vibe}</span> · {track.description}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (previewingTrackId === track.id) {
+                            previewAudioRef.current?.pause();
+                            setPreviewingTrackId(null);
+                          }
+                          onLoadBundledMusic?.(track);
+                        }}
+                        className={`flex flex-1 items-center justify-center gap-1 rounded border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                          isOnTimeline
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                            : 'border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                        }`}
+                      >
+                        {isOnTimeline ? (
+                          <>
+                            <Check className="h-3 w-3" />
+                            On Timeline (+ Add Again)
+                          </>
+                        ) : hasAnyMusic ? (
+                          <>
+                            <Plus className="h-3 w-3" />
+                            Append to Timeline
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="h-3 w-3" />
+                            Add to Track A2
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSingleTrack(track)}
+                        disabled={isDownloadingOne}
+                        title={`Save ${track.fileName} to your computer`}
+                        className="flex items-center gap-1 rounded border border-white/12 bg-[#1D222B] px-2 py-1 text-[10px] font-medium text-slate-200 hover:border-emerald-400/50 hover:text-white disabled:opacity-60 transition-colors"
+                      >
+                        {isDownloadingOne ? (
+                          <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                        ) : (
+                          <Download className="h-3 w-3 text-emerald-400" />
+                        )}
+                        Save MP3
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(track.creditText).catch(() => {});
+                          setCopiedCreditId(track.id);
+                          window.setTimeout(() => setCopiedCreditId(null), 1800);
+                        }}
+                        title="Copy license / track info"
+                        className="flex items-center justify-center rounded border border-white/10 bg-[#1D222B] p-1 text-slate-400 hover:border-white/25 hover:text-slate-100 transition-colors"
+                      >
+                        {isCopied ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="text-[9.5px] text-slate-500">
+              All 10 studio-mastered 256 kbps MP3s are royalty-free (Mixkit Free License — no attribution needed for YouTube, Reels &amp; TikTok).
+            </p>
           </section>
 
           <div className="border-t border-white/[0.07]" />

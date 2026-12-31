@@ -474,8 +474,9 @@ export default function App() {
         vid.crossOrigin = 'anonymous';
       }
       vid.src = url;
-      vid.style.width = '2px';
-      vid.style.height = '2px';
+      // Non-trivial dimensions inside viewport container prevent Chromium from throttling hardware video decode
+      vid.style.width = '16px';
+      vid.style.height = '9px';
 
       if (videoPoolRef.current) {
         videoPoolRef.current.appendChild(vid);
@@ -490,6 +491,18 @@ export default function App() {
         }
       };
       const bumpImmediate = () => setVideoFrameTick((t) => (t + 1) % 1_000_000);
+
+      // Wake Chromium's hardware video decoder immediately when metadata arrives
+      vid.addEventListener('loadedmetadata', () => {
+        if (vid.readyState < 2 && Number.isFinite(vid.duration) && vid.duration > 0.1) {
+          try {
+            vid.currentTime = Math.min(0.04, vid.duration * 0.01);
+          } catch {
+            // ignore
+          }
+        }
+        bumpImmediate();
+      });
 
       vid.addEventListener('loadeddata', () => {
         // Nudge first decoded frame onto the GPU decoder surface
@@ -506,6 +519,20 @@ export default function App() {
       vid.addEventListener('seeked', bumpImmediate);
       vid.addEventListener('playing', bumpImmediate);
       vid.addEventListener('timeupdate', bumpFrame);
+
+      // Use requestVideoFrameCallback when available for silky-smooth canvas frame updates
+      const rVfcVid = vid as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
+      if (typeof rVfcVid.requestVideoFrameCallback === 'function') {
+        const onVideoFrame = () => {
+          bumpFrame();
+          if (vid.isConnected && (videoElementsRef.current.get(clipId) === vid || rearVideoRef.current === vid)) {
+            rVfcVid.requestVideoFrameCallback?.(onVideoFrame);
+          }
+        };
+        rVfcVid.requestVideoFrameCallback(onVideoFrame);
+      }
 
       if (opts?.isRear) {
         rearVideoRef.current = vid;
@@ -652,6 +679,79 @@ export default function App() {
     },
     [attachVideoElement, notify, setProject, totalDurationSec]
   );
+
+  // Unified codec/frame-decode watchdog: catches Windows Chrome MOV/HEVC clips that load metadata
+  // (or error out) without ever decoding a visible video frame (readyState < 2 or videoWidth === 0)
+  const watchClipPlayability = useCallback(
+    (
+      clipId: string,
+      file: File | undefined,
+      vid: HTMLVideoElement,
+      opts?: { isRear?: boolean; isOverlay?: boolean }
+    ) => {
+      if (!file) return;
+      let triggered = false;
+      const triggerTranscode = () => {
+        if (triggered) return;
+        const currentEl = opts?.isRear
+          ? rearVideoRef.current
+          : videoElementsRef.current.get(clipId);
+        if (currentEl !== vid) return;
+        if (vid.readyState >= 2 && vid.videoWidth > 0 && !vid.error) return;
+        triggered = true;
+        void transcodeFileToPlayableUrl(file, clipId, opts);
+      };
+
+      const onErr = () => triggerTranscode();
+      const onData = () => {
+        if (vid.videoWidth === 0) {
+          triggerTranscode();
+        } else {
+          window.clearTimeout(timer);
+        }
+      };
+
+      vid.addEventListener('error', onErr, { once: true });
+      vid.addEventListener('loadeddata', onData, { once: true });
+
+      const timer = window.setTimeout(() => {
+        triggerTranscode();
+      }, 2800);
+    },
+    [transcodeFileToPlayableUrl]
+  );
+
+  // Auto-attach persisted server-backed media (/api/preview-media/... & bundled /audio/...) on load/switch
+  useEffect(() => {
+    project.clips.forEach((clip) => {
+      if (
+        clip.sourceType === 'file' &&
+        clip.videoUrl &&
+        !clip.videoUrl.startsWith('blob:') &&
+        !videoElementsRef.current.has(clip.id)
+      ) {
+        attachVideoElement(clip.id, clip.videoUrl);
+      }
+    });
+    if (project.audio.musicUrl && !project.audio.musicUrl.startsWith('blob:')) {
+      if (!musicAudioRef.current) {
+        musicAudioRef.current = new Audio();
+        musicAudioRef.current.crossOrigin = 'anonymous';
+      }
+      if (!musicAudioRef.current.src.endsWith(project.audio.musicUrl)) {
+        musicAudioRef.current.src = project.audio.musicUrl;
+        musicAudioRef.current.preload = 'auto';
+      }
+    }
+    (project.extraAudioClips ?? []).forEach((ea) => {
+      if (ea.audioUrl && !ea.audioUrl.startsWith('blob:') && !extraAudioElsRef.current.has(ea.id)) {
+        const audioEl = new Audio(ea.audioUrl);
+        audioEl.crossOrigin = 'anonymous';
+        audioEl.preload = 'auto';
+        extraAudioElsRef.current.set(ea.id, audioEl);
+      }
+    });
+  }, [project.clips, project.audio.musicUrl, project.extraAudioClips, attachVideoElement]);
 
   // 3-Minute Automatic Background Auto-Save
   useEffect(() => {
@@ -901,19 +1001,32 @@ export default function App() {
       }
     }
 
-    // Stacked Extra Audio layers (SFX, narration, secondary tracks)
+    // Stacked Extra Audio layers (Additional Music Tracks, SFX, narration)
     (project.extraAudioClips ?? []).forEach((ea) => {
       const el = extraAudioElsRef.current.get(ea.id);
       if (!el) return;
       const inRange = playheadSec >= ea.startTimeSec && playheadSec < ea.endTimeSec;
       const routedViaWebAudio = mediaSourceMapRef.current.has(el);
       el.muted = routedViaWebAudio ? false : ea.muted || a2EffectiveMuted;
-      el.volume = routedViaWebAudio ? 1 : Math.max(0, Math.min(1, ea.volume));
+      const elapsedEa = playheadSec - ea.startTimeSec;
+      const remEa = ea.endTimeSec - playheadSec;
+      const clipDurEa = Math.max(0.5, ea.endTimeSec - ea.startTimeSec);
+      const edgeFade = Math.min(0.6, clipDurEa * 0.15);
+      let eaFadeMult = 1;
+      if (edgeFade > 0 && elapsedEa < edgeFade) {
+        eaFadeMult = Math.min(eaFadeMult, Math.max(0, elapsedEa / edgeFade));
+      }
+      if (edgeFade > 0 && remEa < edgeFade) {
+        eaFadeMult = Math.min(eaFadeMult, Math.max(0, remEa / edgeFade));
+      }
+      el.volume = routedViaWebAudio
+        ? 1
+        : Math.max(0, Math.min(1, ea.volume * project.audio.a2Volume * eaFadeMult));
       if (inRange) {
-        const localTarget = Math.max(0, (ea.trimStartSec ?? 0) + (playheadSec - ea.startTimeSec));
+        const localTarget = Math.max(0, (ea.trimStartSec ?? 0) + elapsedEa);
         const bounded =
           Number.isFinite(el.duration) && el.duration > 0
-            ? Math.min(el.duration - 0.02, localTarget)
+            ? localTarget % Math.max(1, el.duration)
             : localTarget;
         if (Math.abs(el.currentTime - bounded) > (isPlaying ? 0.45 : 0.08)) {
           try {
@@ -1685,15 +1798,14 @@ export default function App() {
         const creationEpochMs = await readVideoCreationEpochMs(file, dur);
         insertClip(dur, creationEpochMs);
 
-        // Detect GoPro HEVC 10-bit / H.265 audio-only decode (videoWidth === 0) and auto-fix via FFmpeg
+        // Verify browser can actually decode frames (catches Windows HEVC .MOV where metadata loads but frames never render)
+        watchClipPlayability(clipId, file, video);
         window.setTimeout(() => {
           const liveVid = videoElementsRef.current.get(clipId);
-          if (liveVid && liveVid.videoWidth === 0) {
-            void transcodeFileToPlayableUrl(file, clipId);
-          } else {
+          if (liveVid && liveVid.readyState >= 2 && liveVid.videoWidth > 0) {
             notify(`Imported video: ${file.name} (${dur.toFixed(1)}s)`);
           }
-        }, 550);
+        }, 650);
 
         // Automatically extract GoPro GPMF embedded GPS telemetry if present in MP4
         if (lower.endsWith('.mp4')) {
@@ -1820,9 +1932,7 @@ export default function App() {
     transcodedClipSetRef.current.delete(clipId);
     const url = URL.createObjectURL(file);
     const video = attachVideoElement(clipId, url);
-    video.onerror = () => {
-      void transcodeFileToPlayableUrl(file, clipId);
-    };
+    watchClipPlayability(clipId, file, video);
     video.onloadedmetadata = () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 15;
       setProject((prev) => ({
@@ -1839,14 +1949,7 @@ export default function App() {
             : c
         ),
       }));
-      window.setTimeout(() => {
-        const liveVid = videoElementsRef.current.get(clipId);
-        if (liveVid && liveVid.videoWidth === 0) {
-          void transcodeFileToPlayableUrl(file, clipId);
-        } else {
-          notify(`Relinked offline media: ${file.name}`);
-        }
-      }, 500);
+      notify(`Relinked offline media: ${file.name}`);
     };
   };
 
@@ -2130,29 +2233,305 @@ export default function App() {
     }
   };
 
-  const handleImportMusic = (file: File) => {
-    const url = URL.createObjectURL(file);
-    if (!musicAudioRef.current) {
-      musicAudioRef.current = new Audio();
-      musicAudioRef.current.crossOrigin = 'anonymous';
-    }
-    musicAudioRef.current.src = url;
-    musicAudioRef.current.loop = true;
+  const appendSequentialExtraAudioEntries = (
+    entries: Array<{ name: string; url: string; estimatedDurSec?: number }>,
+    baseStartSec: number
+  ) => {
+    if (entries.length === 0) return;
+    const existing = [...(project.extraAudioClips ?? [])];
+    const created: ExtraAudioClip[] = [];
+    let cursorSec = Math.max(0, baseStartSec);
+
+    entries.forEach((entry, idx) => {
+      const id = `ea-music-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`;
+      const fallbackDur = entry.estimatedDurSec ?? Math.min(180, Math.max(12, fullTimelineSec - cursorSec));
+      const startSec = cursorSec < fullTimelineSec - 1 ? cursorSec : Math.max(0, playheadSec);
+      const endSec = Math.min(fullTimelineSec, startSec + Math.max(2, fallbackDur));
+      const lane = pickNextFreeLane([...existing, ...created], startSec, endSec);
+
+      const audioEl = new Audio(entry.url);
+      audioEl.crossOrigin = 'anonymous';
+      audioEl.preload = 'auto';
+      extraAudioElsRef.current.set(id, audioEl);
+
+      audioEl.addEventListener(
+        'loadedmetadata',
+        () => {
+          const dur =
+            Number.isFinite(audioEl.duration) && audioEl.duration > 0.5 ? audioEl.duration : fallbackDur;
+          setProject((prev) => ({
+            ...prev,
+            extraAudioClips: (prev.extraAudioClips ?? []).map((ea) =>
+              ea.id === id
+                ? {
+                    ...ea,
+                    sourceDurationSec: Number(dur.toFixed(2)),
+                    endTimeSec: Number(
+                      Math.min(Math.max(fullTimelineSec, ea.startTimeSec + 1), ea.startTimeSec + dur).toFixed(2)
+                    ),
+                  }
+                : ea
+            ),
+          }));
+        },
+        { once: true }
+      );
+
+      created.push({
+        id,
+        name: entry.name,
+        audioUrl: entry.url,
+        lane,
+        startTimeSec: Number(startSec.toFixed(2)),
+        endTimeSec: Number(Math.max(startSec + 1, endSec).toFixed(2)),
+        sourceDurationSec: fallbackDur,
+        volume: 0.9,
+        muted: false,
+      });
+
+      cursorSec = endSec;
+    });
+
     setProject((prev) => ({
       ...prev,
-      audio: { ...prev.audio, musicName: file.name, musicUrl: url, a2Muted: false },
+      extraAudioClips: [...(prev.extraAudioClips ?? []), ...created],
     }));
-    notify(`Added music track on A2: ${file.name} — analyzing beats...`);
+    setSelection({ kind: 'extraAudio', id: created[created.length - 1].id });
+  };
 
-    // Auto-analyze musical beats & drops in background
-    detectAudioBeatsFromUrl(url, Math.max(totalDurationSec, 30))
-      .then((detected) => {
-        setProject((prev) => ({ ...prev, beatSync: detected }));
-        notify(
-          `Detected ${detected.bpm} BPM (${detected.beatTimesSec.length} beats, ${detected.dropTimesSec.length} drops) from ${file.name}`
+  const getNextMusicCursorSec = () => {
+    const primaryEnd = project.audio.musicUrl
+      ? project.audio.musicEndSec ??
+        (musicAudioRef.current && Number.isFinite(musicAudioRef.current.duration) && musicAudioRef.current.duration > 0
+          ? Math.min(fullTimelineSec, (project.audio.musicStartSec ?? 0) + musicAudioRef.current.duration)
+          : fullTimelineSec)
+      : 0;
+    const extraMax = (project.extraAudioClips ?? []).reduce(
+      (max, ea) => Math.max(max, ea.endTimeSec),
+      0
+    );
+    const maxEnd = Math.max(primaryEnd, extraMax);
+    if (maxEnd >= fullTimelineSec - 0.5) {
+      return Math.max(0, Math.min(Math.max(0, fullTimelineSec - 2), playheadSec));
+    }
+    return maxEnd;
+  };
+
+  const handleImportMusicFiles = (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    // If Track A2 primary music is empty, put the first track on A2 and append the rest sequentially
+    if (!project.audio.musicUrl) {
+      const first = list[0];
+      const firstUrl = URL.createObjectURL(first);
+      if (!musicAudioRef.current) {
+        musicAudioRef.current = new Audio();
+        musicAudioRef.current.crossOrigin = 'anonymous';
+      }
+      const primaryAudio = musicAudioRef.current;
+      primaryAudio.src = firstUrl;
+      primaryAudio.loop = list.length === 1;
+
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicName: first.name,
+          musicUrl: firstUrl,
+          a2Muted: false,
+          musicStartSec: 0,
+          musicEndSec: undefined,
+          musicTrimStartSec: 0,
+        },
+      }));
+
+      if (list.length > 1) {
+        const rest = list.slice(1).map((f) => ({ name: f.name, url: URL.createObjectURL(f) }));
+        let queued = false;
+        const queueRest = (firstDurSec: number) => {
+          if (queued) return;
+          queued = true;
+          const clampedFirstEnd = Number(Math.min(fullTimelineSec, Math.max(2, firstDurSec)).toFixed(2));
+          setProject((prev) => ({
+            ...prev,
+            audio: {
+              ...prev.audio,
+              musicEndSec: clampedFirstEnd,
+            },
+          }));
+          appendSequentialExtraAudioEntries(rest, clampedFirstEnd);
+        };
+        primaryAudio.addEventListener(
+          'loadedmetadata',
+          () => {
+            const dur =
+              Number.isFinite(primaryAudio.duration) && primaryAudio.duration > 0.5
+                ? primaryAudio.duration
+                : Math.min(120, fullTimelineSec / list.length);
+            queueRest(dur);
+          },
+          { once: true }
         );
-      })
-      .catch(() => {});
+        window.setTimeout(() => queueRest(Math.min(120, fullTimelineSec / list.length)), 1200);
+        notify(`Added ${list.length} music tracks sequentially on Track A2.`);
+      } else {
+        notify(`Added music track on A2: ${first.name} — analyzing beats...`);
+      }
+
+      detectAudioBeatsFromUrl(firstUrl, Math.max(totalDurationSec, 30))
+        .then((detected) => {
+          setProject((prev) => ({ ...prev, beatSync: detected }));
+          notify(
+            `Detected ${detected.bpm} BPM (${detected.beatTimesSec.length} beats, ${detected.dropTimesSec.length} drops) from ${first.name}`
+          );
+        })
+        .catch(() => {});
+      return;
+    }
+
+    // Track A2 already has music — clamp primary track to its real duration if it was open-ended, then append all new files!
+    const primaryEl = musicAudioRef.current;
+    let baseStart = getNextMusicCursorSec();
+    if (
+      project.audio.musicEndSec === undefined &&
+      primaryEl &&
+      Number.isFinite(primaryEl.duration) &&
+      primaryEl.duration > 0.5
+    ) {
+      const naturalEnd = Number(
+        Math.min(fullTimelineSec, (project.audio.musicStartSec ?? 0) + primaryEl.duration).toFixed(2)
+      );
+      setProject((prev) => ({
+        ...prev,
+        audio: { ...prev.audio, musicEndSec: naturalEnd },
+      }));
+      baseStart = naturalEnd < fullTimelineSec - 0.5 ? naturalEnd : baseStart;
+    }
+
+    const entries = list.map((f) => ({ name: f.name, url: URL.createObjectURL(f) }));
+    appendSequentialExtraAudioEntries(entries, baseStart);
+    notify(
+      list.length === 1
+        ? `Added extra music track "${list[0].name}" to timeline.`
+        : `Added ${list.length} music tracks to timeline.`
+    );
+  };
+
+  const handleImportMusic = (file: File) => {
+    handleImportMusicFiles([file]);
+  };
+
+  const handleLoadBundledMusic = (track: {
+    title: string;
+    url: string;
+    bpm: number;
+    fileName: string;
+  }) => {
+    const label = `${track.title} (Royalty-Free)`;
+
+    // If Track A2 is empty, load as primary Track A2 music; otherwise append as an additional music track!
+    if (!project.audio.musicUrl) {
+      if (!musicAudioRef.current) {
+        musicAudioRef.current = new Audio();
+        musicAudioRef.current.crossOrigin = 'anonymous';
+      }
+      const primaryAudio = musicAudioRef.current;
+      primaryAudio.src = track.url;
+      primaryAudio.loop = true;
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicName: label,
+          musicUrl: track.url,
+          a2Muted: false,
+          musicStartSec: 0,
+          musicEndSec: undefined,
+          musicTrimStartSec: 0,
+        },
+      }));
+      notify(`Loaded "${track.title}" (${track.bpm} BPM) onto Track A2 — analyzing beats...`);
+
+      detectAudioBeatsFromUrl(track.url, Math.max(totalDurationSec, 30))
+        .then((detected) => {
+          setProject((prev) => ({ ...prev, beatSync: detected }));
+          notify(
+            `Synced ${detected.bpm} BPM (${detected.beatTimesSec.length} beats, ${detected.dropTimesSec.length} drops) from ${track.title}`
+          );
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const primaryEl = musicAudioRef.current;
+    let baseStart = getNextMusicCursorSec();
+    if (
+      project.audio.musicEndSec === undefined &&
+      primaryEl &&
+      Number.isFinite(primaryEl.duration) &&
+      primaryEl.duration > 0.5
+    ) {
+      const naturalEnd = Number(
+        Math.min(fullTimelineSec, (project.audio.musicStartSec ?? 0) + primaryEl.duration).toFixed(2)
+      );
+      setProject((prev) => ({
+        ...prev,
+        audio: { ...prev.audio, musicEndSec: naturalEnd },
+      }));
+      baseStart = naturalEnd < fullTimelineSec - 0.5 ? naturalEnd : baseStart;
+    }
+    appendSequentialExtraAudioEntries([{ name: label, url: track.url }], baseStart);
+    notify(`Added "${track.title}" as an additional music track on the timeline.`);
+  };
+
+  const handleRemoveMusicTrack = (target: 'primary' | string) => {
+    if (target === 'primary') {
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        musicAudioRef.current.removeAttribute('src');
+      }
+      // Promote first extra audio clip to primary if one exists? No, keep clear and simple: just clear primary
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicName: null,
+          musicUrl: null,
+          musicStartSec: 0,
+          musicEndSec: undefined,
+          musicTrimStartSec: 0,
+        },
+      }));
+      notify('Removed primary music track from Track A2.');
+      return;
+    }
+    const el = extraAudioElsRef.current.get(target);
+    if (el) {
+      el.pause();
+      extraAudioElsRef.current.delete(target);
+    }
+    setProject((prev) => ({
+      ...prev,
+      extraAudioClips: (prev.extraAudioClips ?? []).filter((ea) => ea.id !== target),
+    }));
+    notify('Removed extra music track from timeline.');
+  };
+
+  const handleToggleMusicTrackMute = (target: 'primary' | string) => {
+    if (target === 'primary') {
+      setProject((prev) => ({
+        ...prev,
+        audio: { ...prev.audio, a2Muted: !prev.audio.a2Muted },
+      }));
+      return;
+    }
+    setProject((prev) => ({
+      ...prev,
+      extraAudioClips: (prev.extraAudioClips ?? []).map((ea) =>
+        ea.id === target ? { ...ea, muted: !ea.muted } : ea
+      ),
+    }));
   };
 
   const handleCompleteNewProjectWizard = (payload: WizardBuildPayload) => {
@@ -2188,7 +2567,7 @@ export default function App() {
     setMediaBin(nextBin);
     setActiveSourceBinId(nextBin[0]?.id ?? null);
 
-    // Register raw files and attach HTMLVideoElements (+ auto-transcode HEVC/MKV if needed)
+    // Register raw files and attach HTMLVideoElements (+ auto-transcode HEVC/MOV/MKV if browser can't decode frames)
     const fileLookup = new Map(clipFiles.map((cf) => [cf.id, cf]));
     nextProject.clips.forEach((clip) => {
       const entry = fileLookup.get(clip.id);
@@ -2201,31 +2580,18 @@ export default function App() {
       } else if (clip.videoUrl) {
         const vid = attachVideoElement(clip.id, clip.videoUrl);
         if (entry) {
-          vid.onloadedmetadata = () => {
-            window.setTimeout(() => {
-              const live = videoElementsRef.current.get(clip.id);
-              if (live && live.videoWidth === 0) {
-                void transcodeFileToPlayableUrl(entry.file, clip.id);
-              }
-            }, 550);
-          };
+          watchClipPlayability(clip.id, entry.file, vid);
         }
       }
     });
 
-    // Attach optional Rear-Cam PiP video element (+ auto-transcode if HEVC/MKV)
+    // Attach optional Rear-Cam PiP video element (+ auto-transcode if HEVC/MOV/MKV)
     if (rearCamFile && nextProject.rearCam?.videoUrl) {
       if (rearCamFile.needsTranscode) {
         void transcodeFileToPlayableUrl(rearCamFile.file, 'rear-cam', { isRear: true });
       } else {
         const rVid = attachVideoElement('rear-cam', nextProject.rearCam.videoUrl, { isRear: true });
-        rVid.onloadedmetadata = () => {
-          window.setTimeout(() => {
-            if (rearVideoRef.current && rearVideoRef.current.videoWidth === 0) {
-              void transcodeFileToPlayableUrl(rearCamFile.file, 'rear-cam', { isRear: true });
-            }
-          }, 550);
-        };
+        watchClipPlayability('rear-cam', rearCamFile.file, rVid, { isRear: true });
       }
     }
 
@@ -4460,9 +4826,12 @@ export default function App() {
     const trimEnd = Math.max(trimStart + 0.2, Math.min(item.durationSec, item.outSec));
 
     if (item.sourceType === 'file' && item.videoUrl) {
-      attachVideoElement(clipId, item.videoUrl);
+      const vid = attachVideoElement(clipId, item.videoUrl);
       const rawFile = binFileMapRef.current.get(item.id);
-      if (rawFile) rawFileMapRef.current.set(clipId, rawFile);
+      if (rawFile) {
+        rawFileMapRef.current.set(clipId, rawFile);
+        watchClipPlayability(clipId, rawFile, vid);
+      }
     }
 
     const newClip: VideoClip = {
@@ -4898,18 +5267,29 @@ export default function App() {
           const a2EffectiveMuted =
             project.audio.a2Muted || (project.audio.a1Solo && !project.audio.a2Solo);
           const baseA2 = a2EffectiveMuted ? 0 : project.audio.a2Volume;
-          const fadeIn = project.audio.musicFadeInSec ?? 0;
-          const fadeOut = project.audio.musicFadeOutSec ?? 0;
-          const elapsedM = tSec - exportMusicStart;
-          const remM = exportMusicEnd - tSec;
-          let fadeMult = tSec >= exportMusicStart && tSec < exportMusicEnd ? 1 : 0;
-          if (fadeMult > 0 && fadeIn > 0 && elapsedM < fadeIn) {
-            fadeMult = Math.min(fadeMult, Math.max(0, elapsedM / fadeIn));
+          const anyExtraAudioActive = (project.extraAudioClips ?? []).some(
+            (ea) => !ea.muted && tSec >= ea.startTimeSec && tSec < ea.endTimeSec
+          );
+          const inPrimaryMusic =
+            Boolean(project.audio.musicUrl) && tSec >= exportMusicStart && tSec < exportMusicEnd;
+          if (anyExtraAudioActive) {
+            a2GainRef.current.gain.value = baseA2;
+          } else if (inPrimaryMusic) {
+            const fadeIn = project.audio.musicFadeInSec ?? 0;
+            const fadeOut = project.audio.musicFadeOutSec ?? 0;
+            const elapsedM = tSec - exportMusicStart;
+            const remM = exportMusicEnd - tSec;
+            let fadeMult = 1;
+            if (fadeIn > 0 && elapsedM < fadeIn) {
+              fadeMult = Math.min(fadeMult, Math.max(0, elapsedM / fadeIn));
+            }
+            if (fadeOut > 0 && remM < fadeOut) {
+              fadeMult = Math.min(fadeMult, Math.max(0, remM / fadeOut));
+            }
+            a2GainRef.current.gain.value = baseA2 * fadeMult;
+          } else {
+            a2GainRef.current.gain.value = 0;
           }
-          if (fadeMult > 0 && fadeOut > 0 && remM < fadeOut) {
-            fadeMult = Math.min(fadeMult, Math.max(0, remM / fadeOut));
-          }
-          a2GainRef.current.gain.value = baseA2 * fadeMult;
         }
 
         // Sync active file-based video clip + stacked overlay videos
@@ -5190,6 +5570,7 @@ export default function App() {
     if (files.length === 0) return;
 
     const videos: File[] = [];
+    const audios: File[] = [];
     for (const file of files) {
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.fit') || lower.endsWith('.gpx') || lower.endsWith('.tcx')) {
@@ -5202,7 +5583,7 @@ export default function App() {
         lower.endsWith('.aac') ||
         lower.endsWith('.ogg')
       ) {
-        handleImportMusic(file);
+        audios.push(file);
       } else if (lower.endsWith('.velostudio.json') || lower.endsWith('.json')) {
         try {
           const parsed = JSON.parse(await file.text()) as StudioProject;
@@ -5219,6 +5600,9 @@ export default function App() {
       ) {
         videos.push(file);
       }
+    }
+    if (audios.length > 0) {
+      handleImportMusicFiles(audios);
     }
     if (videos.length > 0) {
       handleImportVideoFiles(videos);
@@ -5239,10 +5623,10 @@ export default function App() {
       onDrop={handleGlobalDrop}
       className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#111317] text-[#F1F5F9]"
     >
-      {/* Hidden DOM-mounted Video Decode Pool (guarantees reliable frame decoding in Chromium/Safari) */}
+      {/* Viewport-mounted Video Decode Pool (non-zero opacity & in-viewport prevents Chromium decode culling) */}
       <div
         ref={videoPoolRef}
-        className="pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0"
+        className="pointer-events-none fixed bottom-0 right-0 z-[-1] h-16 w-28 overflow-hidden opacity-[0.002]"
         aria-hidden="true"
       />
 
@@ -5389,6 +5773,10 @@ export default function App() {
           onAutoSyncByClock={handleAutoSyncByClock}
           onImportTelemetryFile={handleImportTelemetry}
           onImportMusicFile={handleImportMusic}
+          onImportMusicFiles={handleImportMusicFiles}
+          onLoadBundledMusic={handleLoadBundledMusic}
+          onRemoveMusicTrack={handleRemoveMusicTrack}
+          onToggleMusicTrackMute={handleToggleMusicTrackMute}
           onJumpToHighlight={(rideTimeSec) => {
             const tlSec = mapRideTimeToTimeline(
               rideTimeSec,

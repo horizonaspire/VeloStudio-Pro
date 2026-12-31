@@ -220,28 +220,47 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
 
   const probe = await new Promise<{ durationSec: number; needsTranscode: boolean }>((resolve) => {
     const vid = document.createElement('video');
-    vid.preload = 'metadata';
+    vid.preload = 'auto';
     vid.muted = true;
     vid.playsInline = true;
     let settled = false;
+    let capturedDur = 15;
 
     const finish = (durationSec: number, needsTranscode: boolean) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
       vid.onloadedmetadata = null;
+      vid.onloadeddata = null;
       vid.onerror = null;
       vid.removeAttribute('src');
       vid.load();
       resolve({ durationSec, needsTranscode });
     };
 
-    const timer = window.setTimeout(() => finish(15, true), 2600);
-    vid.onerror = () => finish(15, true);
+    const timer = window.setTimeout(() => finish(capturedDur, true), 3000);
+    vid.onerror = () => finish(capturedDur, true);
     vid.onloadedmetadata = () => {
       const dur = Number.isFinite(vid.duration) && vid.duration > 0.5 ? vid.duration : 15;
-      const audioOnlyHevc = vid.videoWidth === 0;
-      finish(Number(dur.toFixed(1)), audioOnlyHevc);
+      capturedDur = Number(dur.toFixed(1));
+      if (vid.videoWidth === 0) {
+        finish(capturedDur, true);
+        return;
+      }
+      if (vid.readyState >= 2) {
+        finish(capturedDur, false);
+        return;
+      }
+      // Nudge browser to actually decode frame 1 (catches Windows HEVC .MOV where metadata loads but video frames never decode)
+      try {
+        vid.currentTime = Math.min(0.05, Math.max(0, dur * 0.01));
+      } catch {
+        // ignore
+      }
+    };
+    vid.onloadeddata = () => {
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0.5 ? Number(vid.duration.toFixed(1)) : capturedDur;
+      finish(dur, vid.videoWidth === 0);
     };
     vid.src = videoUrl;
   });

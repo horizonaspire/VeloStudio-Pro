@@ -79,7 +79,10 @@ function drawSingleClip(
       return;
     }
 
-    // Video is still decoding or being transcoded to H.264 — render crisp studio loading card
+    // Distinguish missing/expired local blob after browser refresh vs active codec conversion
+    const isExpiredLocalBlob = !vid && clip.videoUrl.startsWith('blob:');
+    const hasDecodeError = Boolean(vid?.error);
+
     ctx.filter = 'none';
     const bg = ctx.createLinearGradient(0, 0, width, height);
     bg.addColorStop(0, '#0B1018');
@@ -87,15 +90,27 @@ function drawSingleClip(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    ctx.fillStyle = 'rgba(255,255,255,0.86)';
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
     ctx.font = `700 ${Math.round(16 * s4k)}px "Plus Jakarta Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`Preparing video: ${clip.name}`, width / 2, height / 2 - 12 * s4k);
-    ctx.fillStyle = 'rgba(148,163,184,0.85)';
+    ctx.fillText(
+      isExpiredLocalBlob
+        ? `Relink local video: ${clip.name}`
+        : hasDecodeError
+        ? `Converting codec: ${clip.name}`
+        : `Preparing video: ${clip.name}`,
+      width / 2,
+      height / 2 - 12 * s4k
+    );
+    ctx.fillStyle = 'rgba(148,163,184,0.88)';
     ctx.font = `500 ${Math.round(11.5 * s4k)}px "Plus Jakarta Sans", sans-serif`;
     ctx.fillText(
-      'Optimizing codec for 4K preview playback… (or click Fix Format on the clip)',
+      isExpiredLocalBlob
+        ? 'Browser reload cleared local file memory — click Relink Video on this clip in Media or Inspector.'
+        : hasDecodeError
+        ? 'Auto-converting MOV/HEVC to H.264 MP4… (or click Fix Format on the clip)'
+        : 'Optimizing codec for preview playback… (or click Fix Format on the clip)',
       width / 2,
       height / 2 + 14 * s4k
     );

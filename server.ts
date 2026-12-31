@@ -4,11 +4,21 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import ffmpegStatic from 'ffmpeg-static';
 import { createServer as createViteServer } from 'vite';
 
 const PORT = 3000;
 const CACHE_DIR = path.join(os.tmpdir(), 'velostudio-preview-cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+function resolveFfmpegBin(): string {
+  if (typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 && fs.existsSync(ffmpegStatic)) {
+    return ffmpegStatic;
+  }
+  return 'ffmpeg';
+}
+
+const FFMPEG_BIN = resolveFfmpegBin();
 
 // Cleanup old cached preview videos (> 3 hours old)
 function pruneOldCacheFiles() {
@@ -28,29 +38,34 @@ function pruneOldCacheFiles() {
 
 function runFfmpegTranscode(inputPath: string, outputPath: string): Promise<{ durationSec: number }> {
   return new Promise((resolve, reject) => {
-    // Universal browser-playable H.264 Baseline/Main yuv420p + AAC + faststart MP4
+    // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
+    // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and converts 10-bit HDR MOV/HEVC reliably
     const args = [
       '-y',
+      '-err_detect',
+      'ignore_err',
       '-i',
       inputPath,
       '-map',
       '0:v:0',
       '-map',
       '0:a:0?',
+      '-sn',
+      '-dn',
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'ultrafast',
       '-crf',
-      '21',
+      '22',
       '-profile:v',
-      'high',
+      'main',
       '-level',
-      '4.2',
+      '4.1',
       '-pix_fmt',
       'yuv420p',
       '-vf',
-      "scale='min(1920,iw)':-2:flags=lanczos",
+      "scale='min(1920,iw)':-2:flags=lanczos,format=yuv420p",
       '-c:a',
       'aac',
       '-b:a',
@@ -62,7 +77,7 @@ function runFfmpegTranscode(inputPath: string, outputPath: string): Promise<{ du
       outputPath,
     ];
 
-    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (chunk) => {
       stderr += chunk.toString();

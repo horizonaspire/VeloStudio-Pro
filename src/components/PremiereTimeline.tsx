@@ -2382,10 +2382,16 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
         ref={musicFileRef}
         type="file"
         accept="audio/*,.mp3,.wav,.m4a,.ogg"
+        multiple
         className="hidden"
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) onImportMusicFile(f);
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          if (files.length > 0) {
+            onImportMusicFile(files[0]);
+            if (files.length > 1) {
+              onAddExtraAudioFiles(files.slice(1));
+            }
+          }
           e.target.value = '';
         }}
       />
