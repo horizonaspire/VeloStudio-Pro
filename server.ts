@@ -447,19 +447,31 @@ async function startServer() {
       return;
     }
 
-    if (localGit.dirty) {
-      res.status(409).json({
-        ok: false,
-        error:
-          'Local uncommitted changes were detected in this folder. Commit or stash your local edits first so updating from GitHub does not overwrite your work.',
-      });
-      return;
-    }
-
     const branch = parseSafeGitBranch(req.body?.branch || localGit.branch || 'main');
     const steps: string[] = [];
 
     try {
+      if (localGit.dirty) {
+        const stashLabel = `velostudio-auto-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+        const stashRes = await runSafeProcess(
+          'git',
+          ['stash', 'push', '-u', '-m', stashLabel],
+          cwd,
+          20000
+        );
+        if (stashRes.code !== 0) {
+          res.status(409).json({
+            ok: false,
+            error:
+              stashRes.stderr ||
+              'Local uncommitted changes could not be auto-stashed. Run `git stash -u` in your app folder and try again.',
+            steps,
+          });
+          return;
+        }
+        steps.push('Safely stashed local uncommitted changes (e.g. package-lock.json)');
+      }
+
       const fetchRes = await runSafeProcess('git', ['fetch', 'origin', branch], cwd, 45000);
       if (fetchRes.code !== 0) {
         res.status(500).json({
