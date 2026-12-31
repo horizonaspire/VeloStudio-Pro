@@ -1,5 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, MonitorDown, PlayCircle, Plus, Redo2, RefreshCw, Undo2, Upload, WifiOff } from 'lucide-react';
+import {
+  ChevronDown,
+  Clock,
+  Download,
+  FileDown,
+  FilePlus2,
+  FolderOpen,
+  MonitorDown,
+  PlayCircle,
+  Plus,
+  Redo2,
+  RefreshCw,
+  Save,
+  Undo2,
+  Upload,
+  WifiOff,
+  XCircle,
+} from 'lucide-react';
 import {
   createDefaultWidgetOffsets,
   createDemoRideTelemetry,
@@ -254,6 +271,11 @@ export default function App() {
     outSec: null,
   });
   const [loopInOut, setLoopInOut] = useState(false);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [closeProjectModalOpen, setCloseProjectModalOpen] = useState(false);
+  const [projectClosed, setProjectClosed] = useState(false);
+  const fileMenuRef = useRef<HTMLDivElement | null>(null);
+  const openProjectInputRef = useRef<HTMLInputElement | null>(null);
 
   // Source Monitor & Media Bin (scrub & preview clips before adding to timeline)
   const [showSourceMonitor, setShowSourceMonitor] = useState(false);
@@ -1356,12 +1378,21 @@ export default function App() {
       } else if (mod && key === 'v') {
         e.preventDefault();
         handlePasteClip();
+      } else if (mod && key === 'o') {
+        e.preventDefault();
+        openProjectInputRef.current?.click();
       } else if (mod && key === 's') {
         e.preventDefault();
         saveAutosaveProject(project);
         const list = saveProjectToLibrary(project);
         setSavedProjects(list);
-        notify('Project saved locally on this computer.');
+        setLastAutosaveLabel('just now');
+        if (e.shiftKey) {
+          exportProjectFile(project);
+          notify(`Saved project file: ${project.name}.velostudio.json`);
+        } else {
+          notify(`Saved project "${project.name}" locally.`);
+        }
       } else if (e.code === 'Space') {
         e.preventDefault();
         setIsPlaying((p) => !p);
@@ -2578,6 +2609,7 @@ export default function App() {
     } = payload;
 
     setIsPlaying(false);
+    setProjectClosed(false);
     setSelection(null);
     setRide(nextRide);
     setGhostRide(nextGhostRide ?? null);
@@ -5609,6 +5641,7 @@ export default function App() {
           const parsed = JSON.parse(await file.text()) as StudioProject;
           if (parsed && Array.isArray(parsed.clips) && parsed.hud) {
             setProject(hydrateProject(parsed));
+            setProjectClosed(false);
             notify(`Loaded dropped project: ${parsed.name}`);
           }
         } catch {
@@ -5629,6 +5662,121 @@ export default function App() {
     }
   };
 
+  // Close File dropdown when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!fileMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (fileMenuRef.current && !fileMenuRef.current.contains(e.target as Node)) {
+        setFileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFileMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [fileMenuOpen]);
+
+  const handleSaveCurrentProject = () => {
+    const list = saveProjectToLibrary(project);
+    setSavedProjects(list);
+    saveAutosaveProject(project);
+    setLastAutosaveLabel('just now');
+    setFileMenuOpen(false);
+    notify(`Saved project "${project.name}" locally.`);
+  };
+
+  const handleSaveProjectAsFile = () => {
+    const list = saveProjectToLibrary(project);
+    setSavedProjects(list);
+    saveAutosaveProject(project);
+    setLastAutosaveLabel('just now');
+    exportProjectFile(project);
+    setFileMenuOpen(false);
+    notify(`Saved project file: ${project.name}.velostudio.json`);
+  };
+
+  const handleOpenProjectFile = async (file: File) => {
+    try {
+      const parsed = JSON.parse(await file.text()) as StudioProject;
+      if (!parsed || !Array.isArray(parsed.clips) || !parsed.hud) {
+        throw new Error('Invalid project file.');
+      }
+      setIsPlaying(false);
+      setProject(hydrateProject(parsed));
+      setPlayheadSec(0);
+      setSelection(null);
+      setProjectClosed(false);
+      setFileMenuOpen(false);
+      notify(`Opened project file: ${parsed.name}`);
+    } catch {
+      notify('Could not open that project file. Please select a valid .velostudio.json file.');
+    }
+  };
+
+  const handleOpenSavedProject = (proj: StudioProject) => {
+    setIsPlaying(false);
+    setProject(hydrateProject(proj));
+    setPlayheadSec(0);
+    setSelection(null);
+    setProjectClosed(false);
+    setFileMenuOpen(false);
+    notify(`Opened project "${proj.name}".`);
+  };
+
+  const handleCloseProject = (saveFirst: boolean) => {
+    const closedName = project.name;
+    if (saveFirst) {
+      const list = saveProjectToLibrary(project);
+      setSavedProjects(list);
+      saveAutosaveProject(project);
+      setLastAutosaveLabel('just now');
+    }
+    setIsPlaying(false);
+    videoElementsRef.current.forEach((v) => {
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+        v.remove();
+      } catch {
+        // ignore
+      }
+    });
+    videoElementsRef.current.clear();
+    if (rearVideoRef.current) {
+      try {
+        rearVideoRef.current.pause();
+        rearVideoRef.current.remove();
+      } catch {
+        // ignore
+      }
+      rearVideoRef.current = null;
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+      musicAudioRef.current.removeAttribute('src');
+    }
+    extraAudioElsRef.current.forEach((a) => {
+      a.pause();
+      a.removeAttribute('src');
+    });
+    extraAudioElsRef.current.clear();
+    setSelection(null);
+    setPlayheadSec(0);
+    setClipStatusMap({});
+    setMediaBin([]);
+    setActiveSourceBinId(null);
+    setCloseProjectModalOpen(false);
+    setFileMenuOpen(false);
+    setProjectClosed(true);
+    notify(saveFirst ? `Saved and closed "${closedName}".` : `Closed "${closedName}".`);
+  };
+
   return (
     <div
       onDragOver={(e) => {
@@ -5643,6 +5791,19 @@ export default function App() {
       onDrop={handleGlobalDrop}
       className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#111317] text-[#F1F5F9]"
     >
+      {/* Hidden Project File Picker (.velostudio.json / .json) */}
+      <input
+        ref={openProjectInputRef}
+        type="file"
+        accept=".json,.velostudio.json"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleOpenProjectFile(f);
+          e.target.value = '';
+        }}
+      />
+
       {/* Viewport-mounted Video Decode Pool (non-zero opacity & in-viewport prevents Chromium decode culling) */}
       <div
         ref={videoPoolRef}
@@ -5666,18 +5827,135 @@ export default function App() {
       )}
 
       {/* TOP BAR CONTRACT: 3 CLEAN ZONES SEPARATED BY GAP-8 */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#181B20] px-5">
-        {/* Zone 1: Single-line Brand Wordmark */}
-        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-          <img
-            src="/icon.svg"
-            alt="VeloStudio Pro"
-            className="h-6 w-6 rounded"
-            referrerPolicy="no-referrer"
-          />
-          <span className="text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-            VeloStudio Pro
-          </span>
+      <header className="flex h-12 shrink-0 items-center justify-between gap-6 border-b border-white/[0.08] bg-[#181B20] px-5">
+        {/* Zone 1: Single-line Brand Wordmark + Project File Menu */}
+        <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+          <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
+            <img
+              src="/icon.svg"
+              alt="VeloStudio Pro"
+              className="h-6 w-6 rounded"
+              referrerPolicy="no-referrer"
+            />
+            <span className="text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+              VeloStudio Pro
+            </span>
+          </div>
+
+          {/* Desktop-style File Menu (Open / Save / Save As / Close Project) */}
+          <div ref={fileMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setFileMenuOpen((o) => !o)}
+              className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                fileMenuOpen
+                  ? 'border-[#3B82F6]/70 bg-[#2563EB]/20 text-white'
+                  : 'border-white/[0.1] bg-[#111317] text-slate-200 hover:border-white/25 hover:text-white'
+              }`}
+              title="Project File Menu (Open, Save, Close)"
+            >
+              File
+              <ChevronDown className="h-3 w-3 opacity-80" />
+            </button>
+
+            {fileMenuOpen && (
+              <div className="absolute left-0 top-full z-50 mt-1.5 w-64 rounded-lg border border-white/12 bg-[#1A1E26] p-1.5 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    setNewProjectWizardOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-100 hover:bg-white/10 transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <FilePlus2 className="h-3.5 w-3.5 text-[#FDBA74]" />
+                    New Ride Project…
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    openProjectInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-100 hover:bg-white/10 transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                    Open Project File…
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-slate-500">Ctrl+O</span>
+                </button>
+
+                <div className="my-1 border-t border-white/[0.08]" />
+
+                <button
+                  type="button"
+                  disabled={projectClosed}
+                  onClick={handleSaveCurrentProject}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-100 hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <Save className="h-3.5 w-3.5 text-emerald-400" />
+                    Save Project
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-slate-500">Ctrl+S</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={projectClosed}
+                  onClick={handleSaveProjectAsFile}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-100 hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <FileDown className="h-3.5 w-3.5 text-blue-400" />
+                    Save Project File (.json)…
+                  </span>
+                  <span className="font-mono-tabular text-[10px] text-slate-500">⇧Ctrl+S</span>
+                </button>
+
+                <div className="my-1 border-t border-white/[0.08]" />
+
+                <button
+                  type="button"
+                  disabled={projectClosed}
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    setCloseProjectModalOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-rose-300 hover:bg-rose-500/15 disabled:opacity-40 disabled:hover:bg-transparent transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                    Close Project
+                  </span>
+                </button>
+
+                {savedProjects.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-white/[0.08]" />
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      Open Recent
+                    </div>
+                    <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                      {savedProjects.slice(0, 5).map((sp) => (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => handleOpenSavedProject(sp)}
+                          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11px] text-slate-300 hover:bg-white/10 hover:text-white transition-colors"
+                        >
+                          <Clock className="h-3 w-3 shrink-0 text-slate-500" />
+                          <span className="truncate flex-1">{sp.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Zone 2: Concise Single-Line Navigation Links */}
@@ -5693,9 +5971,12 @@ export default function App() {
           ).map((item) => (
             <button
               key={item.id}
-              onClick={() => setLeftTab(item.id)}
+              onClick={() => {
+                setProjectClosed(false);
+                setLeftTab(item.id);
+              }}
               className={`relative py-3.5 transition-colors whitespace-nowrap shrink-0 ${
-                leftTab === item.id
+                !projectClosed && leftTab === item.id
                   ? 'text-white after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-[#2680EB]'
                   : 'text-slate-400 hover:text-slate-100'
               }`}
@@ -5719,7 +6000,7 @@ export default function App() {
           <div className="flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#111317] p-0.5">
             <button
               onClick={handleUndo}
-              disabled={historyCounts.undo === 0}
+              disabled={historyCounts.undo === 0 || projectClosed}
               title="Undo (Ctrl+Z)"
               className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent"
             >
@@ -5727,7 +6008,7 @@ export default function App() {
             </button>
             <button
               onClick={handleRedo}
-              disabled={historyCounts.redo === 0}
+              disabled={historyCounts.redo === 0 || projectClosed}
               title="Redo (Ctrl+Shift+Z)"
               className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent"
             >
@@ -5766,8 +6047,9 @@ export default function App() {
             )}
           </button>
           <button
+            disabled={projectClosed}
             onClick={() => setExportModalOpen(true)}
-            className="flex items-center gap-1.5 rounded-md bg-[#2563EB] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 rounded-md bg-[#2563EB] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
             Export Video
@@ -5775,8 +6057,95 @@ export default function App() {
         </div>
       </header>
 
-      {/* MIDDLE WORKSPACE: LEFT DOCK | LIVE STAGE | RIGHT INSPECTOR */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {projectClosed ? (
+        <main className="flex flex-1 flex-col items-center justify-center bg-[#111317] px-6 py-10">
+          <div className="w-full max-w-xl rounded-xl border border-white/[0.08] bg-[#181B20] p-7 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <img
+                src="/icon.svg"
+                alt="VeloStudio Pro"
+                className="h-9 w-9 rounded-lg"
+                referrerPolicy="no-referrer"
+              />
+              <div>
+                <h1 className="text-base font-bold text-white">No Project Open</h1>
+                <p className="text-xs text-slate-400">
+                  Open an existing project file, start a new ride edit, or reopen a saved project below.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => openProjectInputRef.current?.click()}
+                className="flex flex-col items-start gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 p-3.5 text-left hover:bg-sky-500/25 transition-colors"
+              >
+                <FolderOpen className="h-4 w-4 text-sky-300" />
+                <span className="text-xs font-semibold text-white">Open Project File</span>
+                <span className="text-[10.5px] text-slate-400">.velostudio.json</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewProjectWizardOpen(true)}
+                className="flex flex-col items-start gap-1.5 rounded-lg border border-[#E5731B]/50 bg-[#E5731B]/15 p-3.5 text-left hover:bg-[#E5731B]/25 transition-colors"
+              >
+                <FilePlus2 className="h-4 w-4 text-[#FDBA74]" />
+                <span className="text-xs font-semibold text-white">New Ride Project</span>
+                <span className="text-[10.5px] text-slate-400">Import video &amp; FIT</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setProject(createInitialDemoProject());
+                  setRide(createDemoRideTelemetry(false));
+                  setGhostRide(createDemoRideTelemetry(true));
+                  setPlayheadSec(4.2);
+                  setSelection(null);
+                  setProjectClosed(false);
+                  notify('Loaded Alpine Pass demo ride.');
+                }}
+                className="flex flex-col items-start gap-1.5 rounded-lg border border-white/12 bg-[#14171D] p-3.5 text-left hover:border-white/25 hover:bg-[#1D222B] transition-colors"
+              >
+                <PlayCircle className="h-4 w-4 text-emerald-400" />
+                <span className="text-xs font-semibold text-white">Open Demo Ride</span>
+                <span className="text-[10.5px] text-slate-400">Sample telemetry</span>
+              </button>
+            </div>
+
+            {savedProjects.length > 0 && (
+              <div className="mt-6">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Saved Projects on This Computer
+                </div>
+                <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                  {savedProjects.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => handleOpenSavedProject(sp)}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#14171D] px-3 py-2 text-left hover:border-sky-400/50 hover:bg-[#1C212A] transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-slate-100">
+                          {sp.name}
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-[10px] text-slate-400">
+                          {sp.clips.length} clip{sp.clips.length === 1 ? '' : 's'} · {sp.aspectRatio}
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-[11px] font-medium text-sky-300">Open →</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <>
+          {/* MIDDLE WORKSPACE: LEFT DOCK | LIVE STAGE | RIGHT INSPECTOR */}
+          <div className="flex min-h-0 flex-1 overflow-hidden">
         <LeftDock
           activeTab={leftTab}
           project={project}
@@ -6232,6 +6601,50 @@ export default function App() {
         playheadSec={playheadSec}
         onSeek={setPlayheadSec}
       />
+        </>
+      )}
+
+      {/* CLOSE PROJECT CONFIRMATION MODAL */}
+      {closeProjectModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onClick={() => setCloseProjectModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-white/12 bg-[#181B20] p-5 shadow-2xl"
+          >
+            <h2 className="text-sm font-bold text-white">Close Project?</h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+              Do you want to save <span className="font-semibold text-white">"{project.name}"</span> before closing it?
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCloseProjectModalOpen(false)}
+                className="rounded-md border border-white/12 bg-[#111317] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCloseProject(false)}
+                className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 transition-colors"
+              >
+                Close Without Saving
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCloseProject(true)}
+                className="flex items-center gap-1.5 rounded-md bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Save &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODALS */}
       <ExportModal
