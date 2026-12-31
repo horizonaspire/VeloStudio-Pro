@@ -37,6 +37,11 @@ function drawCoverSource(
   ctx.drawImage(source, dx, dy, dw, dh);
 }
 
+export interface ClipTranscodeStatus {
+  phase: 'uploading' | 'converting' | 'error';
+  message: string;
+}
+
 function drawSingleClip(
   ctx: CanvasRenderingContext2D,
   clip: VideoClip,
@@ -44,7 +49,8 @@ function drawSingleClip(
   width: number,
   height: number,
   videoElements: Map<string, HTMLVideoElement>,
-  onAssetLoad?: () => void
+  onAssetLoad?: () => void,
+  clipStatusMap?: Record<string, ClipTranscodeStatus>
 ) {
   const look = COLOR_LOOK_OPTIONS.find((c) => c.id === clip.colorLook) ?? COLOR_LOOK_OPTIONS[0];
   const s4k = Math.min(width, height) / 720;
@@ -79,7 +85,8 @@ function drawSingleClip(
       return;
     }
 
-    // Distinguish missing/expired local blob after browser refresh vs active codec conversion
+    // Distinguish active chunked upload / H.264 conversion / real error / expired reload blob
+    const liveStatus = clipStatusMap?.[clip.id];
     const isExpiredLocalBlob = !vid && clip.videoUrl.startsWith('blob:');
     const hasDecodeError = Boolean(vid?.error);
 
@@ -90,30 +97,31 @@ function drawSingleClip(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.fillStyle = liveStatus?.phase === 'error' ? '#FCA5A5' : 'rgba(255,255,255,0.92)';
     ctx.font = `700 ${Math.round(16 * s4k)}px "Plus Jakarta Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(
-      isExpiredLocalBlob
-        ? `Relink local video: ${clip.name}`
-        : hasDecodeError
-        ? `Converting codec: ${clip.name}`
-        : `Preparing video: ${clip.name}`,
-      width / 2,
-      height / 2 - 12 * s4k
-    );
-    ctx.fillStyle = 'rgba(148,163,184,0.88)';
+    const headline = liveStatus
+      ? liveStatus.phase === 'error'
+        ? `Preview failed: ${clip.name}`
+        : `Optimizing video: ${clip.name}`
+      : isExpiredLocalBlob
+      ? `Relink local video: ${clip.name}`
+      : hasDecodeError
+      ? `Converting codec: ${clip.name}`
+      : `Preparing video: ${clip.name}`;
+    ctx.fillText(headline, width / 2, height / 2 - 12 * s4k);
+
+    ctx.fillStyle = liveStatus?.phase === 'error' ? 'rgba(252,165,165,0.88)' : 'rgba(148,163,184,0.92)';
     ctx.font = `500 ${Math.round(11.5 * s4k)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText(
-      isExpiredLocalBlob
-        ? 'Browser reload cleared local file memory — click Relink Video on this clip in Media or Inspector.'
-        : hasDecodeError
-        ? 'Auto-converting MOV/HEVC to H.264 MP4… (or click Fix Format on the clip)'
-        : 'Optimizing codec for preview playback… (or click Fix Format on the clip)',
-      width / 2,
-      height / 2 + 14 * s4k
-    );
+    const subline = liveStatus
+      ? liveStatus.message
+      : isExpiredLocalBlob
+      ? 'Browser reload cleared local file memory — click Relink Video on this clip in Media or Inspector.'
+      : hasDecodeError
+      ? 'Auto-converting MOV/HEVC to H.264 MP4… (or click Fix Format on the clip)'
+      : 'Waiting for first decoded frame… (click Fix Format if clip is HEVC/MOV)';
+    ctx.fillText(subline, width / 2, height / 2 + 14 * s4k);
     ctx.restore();
     return;
   }
@@ -178,6 +186,7 @@ export interface RenderVideoParams {
   chromaKeyMode?: boolean;
   transparentMode?: boolean;
   onAssetLoad?: () => void;
+  clipStatusMap?: Record<string, ClipTranscodeStatus>;
 }
 
 function applyTransitionEasing(t: number, easing: VideoClip['transitionEasing']): number {
@@ -208,6 +217,7 @@ export function renderVideoTrack({
   chromaKeyMode = false,
   transparentMode = false,
   onAssetLoad,
+  clipStatusMap,
 }: RenderVideoParams) {
   if (transparentMode) {
     ctx.clearRect(0, 0, width, height);
@@ -274,7 +284,7 @@ export function renderVideoTrack({
     const cur = ordered[activeIdx];
     const localSrcSec =
       cur.clip.trimStartSec + (timelineSec - cur.timelineStartSec) * cur.clip.speedMultiplier;
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap);
     return;
   }
 

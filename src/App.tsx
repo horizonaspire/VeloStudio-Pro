@@ -22,7 +22,9 @@ import {
   renderOverlayVideos,
   renderRearCamPip,
   renderVideoTrack,
+  type ClipTranscodeStatus,
 } from './engine/stageCompositor';
+import { uploadAndTranscodeVideo } from './engine/videoTranscoder';
 import {
   deleteCustomPreset,
   deleteSavedProject,
@@ -237,6 +239,7 @@ export default function App() {
   const [detectingLocations, setDetectingLocations] = useState(false);
   const [videoFrameTick, setVideoFrameTick] = useState(0);
   const [transcodingClipIds, setTranscodingClipIds] = useState<string[]>([]);
+  const [clipStatusMap, setClipStatusMap] = useState<Record<string, ClipTranscodeStatus>>({});
   const [importingVideoUrl, setImportingVideoUrl] = useState(false);
   const [detectingBeats, setDetectingBeats] = useState(false);
   const [hasCopiedClip, setHasCopiedClip] = useState(false);
@@ -550,30 +553,26 @@ export default function App() {
     []
   );
 
-  // Universal FFmpeg server transcoder -> browser-guaranteed H.264 MP4 (yuv420p + faststart)
+  // Universal FFmpeg server transcoder (chunked 6 MB upload -> portrait/landscape 1080p H.264 MP4)
   const transcodeFileToPlayableUrl = useCallback(
     async (file: File, clipId: string, opts?: { isRear?: boolean; isOverlay?: boolean }) => {
       if (transcodedClipSetRef.current.has(clipId)) return;
       transcodedClipSetRef.current.add(clipId);
       setTranscodingClipIds((prev) => (prev.includes(clipId) ? prev : [...prev, clipId]));
-      notify(`Converting "${file.name}" to universal H.264 MP4 for smooth preview...`);
+      setClipStatusMap((prev) => ({
+        ...prev,
+        [clipId]: { phase: 'uploading', message: 'Preparing H.264 conversion…' },
+      }));
+      notify(`Optimizing "${file.name}" to universal H.264 MP4 for smooth preview...`);
 
       try {
-        const res = await fetch('/api/transcode-preview', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Filename': encodeURIComponent(file.name),
-          },
-          body: file,
+        const data = await uploadAndTranscodeVideo(file, (statusText, phase) => {
+          setClipStatusMap((prev) => ({
+            ...prev,
+            [clipId]: { phase, message: statusText },
+          }));
         });
 
-        if (!res.ok) {
-          const errBody = await res.json().catch(() => ({ error: 'Transcode failed' }));
-          throw new Error(errBody.error || `Transcode HTTP ${res.status}`);
-        }
-
-        const data = (await res.json()) as { url: string; durationSec?: number };
         const vid = attachVideoElement(clipId, data.url, { isRear: opts?.isRear });
 
         const applyDuration = (durSec: number) => {
@@ -665,14 +664,24 @@ export default function App() {
           });
         }
 
+        setClipStatusMap((prev) => {
+          const next = { ...prev };
+          delete next[clipId];
+          return next;
+        });
+        setVideoFrameTick((t) => (t + 1) % 1_000_000);
         notify(`Ready! "${file.name}" converted to universal H.264 MP4.`);
       } catch (err) {
         transcodedClipSetRef.current.delete(clipId);
-        notify(
+        const errMsg =
           err instanceof Error
-            ? `Format fix failed: ${err.message}`
-            : 'Could not convert video format on server.'
-        );
+            ? err.message
+            : 'Could not convert video format on server.';
+        setClipStatusMap((prev) => ({
+          ...prev,
+          [clipId]: { phase: 'error', message: errMsg },
+        }));
+        notify(`Format fix failed: ${errMsg}`);
       } finally {
         setTranscodingClipIds((prev) => prev.filter((id) => id !== clipId));
       }
@@ -1835,13 +1844,19 @@ export default function App() {
     if (!file && clip.videoUrl) {
       try {
         const resp = await fetch(clip.videoUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const blob = await resp.blob();
         file = new File([blob], clip.name || 'clip.mp4', {
           type: blob.type || 'video/mp4',
         });
         rawFileMapRef.current.set(clipId, file);
       } catch {
-        notify('Could not read clip bytes to re-encode. Try re-importing the file.');
+        const msg = 'Local file link expired after reload — click Relink on this clip to re-select the file.';
+        setClipStatusMap((prev) => ({
+          ...prev,
+          [clipId]: { phase: 'error', message: msg },
+        }));
+        notify(msg);
         return;
       }
     }
@@ -1930,7 +1945,24 @@ export default function App() {
   const handleRelinkClipFile = (clipId: string, file: File) => {
     rawFileMapRef.current.set(clipId, file);
     transcodedClipSetRef.current.delete(clipId);
+    setClipStatusMap((prev) => {
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
     const url = URL.createObjectURL(file);
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              name: file.name,
+              videoUrl: url,
+            }
+          : c
+      ),
+    }));
     const video = attachVideoElement(clipId, url);
     watchClipPlayability(clipId, file, video);
     video.onloadedmetadata = () => {
@@ -4676,19 +4708,7 @@ export default function App() {
     );
     notify(`Converting "${file.name}" to smooth H.264 MP4 for Source Monitor...`);
     try {
-      const res = await fetch('/api/transcode-preview', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Filename': encodeURIComponent(file.name),
-        },
-        body: file,
-      });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({ error: 'Transcode failed' }));
-        throw new Error(errBody.error || `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as { url: string; durationSec?: number };
+      const data = await uploadAndTranscodeVideo(file);
       setMediaBin((prev) =>
         prev.map((b) => {
           if (b.id !== binId) return b;
@@ -5927,6 +5947,7 @@ export default function App() {
           videoFrameTick={videoFrameTick}
           videoElementsRef={videoElementsRef}
           rearVideoRef={rearVideoRef}
+          clipStatusMap={clipStatusMap}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onSeek={(sec) => setPlayheadSec(sec)}
           onSetAspectRatio={(ar: AspectRatio) =>

@@ -30,6 +30,7 @@ import {
   renderOverlayVideos,
   renderRearCamPip,
   renderVideoTrack,
+  type ClipTranscodeStatus,
 } from '../engine/stageCompositor';
 import {
   computeSequenceCardsLayout,
@@ -60,6 +61,7 @@ interface PreviewStageProps {
   videoFrameTick: number;
   videoElementsRef: React.MutableRefObject<Map<string, HTMLVideoElement>>;
   rearVideoRef: React.MutableRefObject<HTMLVideoElement | null>;
+  clipStatusMap?: Record<string, ClipTranscodeStatus>;
   onTogglePlay: () => void;
   onSeek: (sec: number) => void;
   onSetAspectRatio: (ar: AspectRatio) => void;
@@ -99,6 +101,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   videoFrameTick,
   videoElementsRef,
   rearVideoRef,
+  clipStatusMap,
   onTogglePlay,
   onSeek,
   onSetAspectRatio,
@@ -390,6 +393,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       videoElements: videoElementsRef.current,
       chromaKeyMode: chromaPreview,
       onAssetLoad: () => setTileTick((t) => t + 1),
+      clipStatusMap,
     });
 
     if (inMvrCard && project.mvrCard) {
@@ -509,6 +513,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     evaluated,
     videoElementsRef,
     rearVideoRef,
+    clipStatusMap,
   ]);
 
   // Direct Canvas Pointer Interactions (Place Text/Rider Pin, or Drag Widgets/Text/Trackers)

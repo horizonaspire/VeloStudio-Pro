@@ -20,6 +20,30 @@ function resolveFfmpegBin(): string {
 
 const FFMPEG_BIN = resolveFfmpegBin();
 
+// Limit concurrent FFmpeg encodes on the server so importing 15+ MOV clips never causes OOM
+const MAX_SERVER_FFMPEG_JOBS = 2;
+let activeServerFfmpegJobs = 0;
+const serverFfmpegQueue: Array<() => void> = [];
+
+function acquireServerFfmpegSlot(): Promise<void> {
+  if (activeServerFfmpegJobs < MAX_SERVER_FFMPEG_JOBS) {
+    activeServerFfmpegJobs += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    serverFfmpegQueue.push(() => {
+      activeServerFfmpegJobs += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseServerFfmpegSlot() {
+  activeServerFfmpegJobs = Math.max(0, activeServerFfmpegJobs - 1);
+  const next = serverFfmpegQueue.shift();
+  if (next) next();
+}
+
 // Cleanup old cached preview videos (> 3 hours old)
 function pruneOldCacheFiles() {
   try {
@@ -36,67 +60,78 @@ function pruneOldCacheFiles() {
   }
 }
 
-function runFfmpegTranscode(inputPath: string, outputPath: string): Promise<{ durationSec: number }> {
-  return new Promise((resolve, reject) => {
-    // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
-    // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and converts 10-bit HDR MOV/HEVC reliably
-    const args = [
-      '-y',
-      '-err_detect',
-      'ignore_err',
-      '-i',
-      inputPath,
-      '-map',
-      '0:v:0',
-      '-map',
-      '0:a:0?',
-      '-sn',
-      '-dn',
-      '-c:v',
-      'libx264',
-      '-preset',
-      'ultrafast',
-      '-crf',
-      '22',
-      '-profile:v',
-      'main',
-      '-level',
-      '4.1',
-      '-pix_fmt',
-      'yuv420p',
-      '-vf',
-      "scale='min(1920,iw)':-2:flags=lanczos,format=yuv420p",
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-ac',
-      '2',
-      '-movflags',
-      '+faststart',
-      outputPath,
-    ];
+async function runFfmpegTranscode(
+  inputPath: string,
+  outputPath: string
+): Promise<{ durationSec: number }> {
+  await acquireServerFfmpegSlot();
+  try {
+    return await new Promise<{ durationSec: number }>((resolve, reject) => {
+      // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
+      // Orientation-aware 1080p cap: Landscape 4K -> 1920x1080, Portrait 4K (iPhone 9:16) -> 1080x1920
+      // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and normalizes 10-bit HDR MOV/HEVC
+      const scaleFilter =
+        "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))':flags=lanczos,format=yuv420p";
+      const args = [
+        '-y',
+        '-err_detect',
+        'ignore_err',
+        '-i',
+        inputPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+        '-sn',
+        '-dn',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-crf',
+        '23',
+        '-profile:v',
+        'high',
+        '-level',
+        '4.2',
+        '-pix_fmt',
+        'yuv420p',
+        '-vf',
+        scaleFilter,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ac',
+        '2',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ];
 
-    const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
+      const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      proc.on('error', (err) => reject(err));
+      proc.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderr.slice(-400)}`));
+          return;
+        }
+        // Parse duration from stderr if present
+        let durationSec = 0;
+        const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        if (m) {
+          durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+        }
+        resolve({ durationSec });
+      });
     });
-    proc.on('error', (err) => reject(err));
-    proc.on('close', (code) => {
-      if (code !== 0) {
-        reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderr.slice(-400)}`));
-        return;
-      }
-      // Parse duration from stderr if present
-      let durationSec = 0;
-      const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-      if (m) {
-        durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
-      }
-      resolve({ durationSec });
-    });
-  });
+  } finally {
+    releaseServerFfmpegSlot();
+  }
 }
 
 function parseGitHubRepoSlug(raw: unknown): { owner: string; repo: string; slug: string } | null {
@@ -516,6 +551,100 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Unexpected error while updating from GitHub.',
         steps,
       });
+    }
+  });
+
+  // Chunked upload session tracker for large 4K MOV/HEVC files (> 32 MB Cloud Run limit)
+  const chunkUploads = new Map<string, { inputPath: string; outputPath: string; createdAt: number }>();
+
+  app.post('/api/transcode-upload/init', express.json({ limit: '1mb' }), (req, res) => {
+    pruneOldCacheFiles();
+    const rawName = typeof req.body?.filename === 'string' ? req.body.filename : 'ride_video.mp4';
+    const safeExt = path.extname(rawName).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+    const jobId = crypto.randomBytes(10).toString('hex');
+    const inputPath = path.join(CACHE_DIR, `in_${jobId}${safeExt}`);
+    const outputPath = path.join(CACHE_DIR, `out_${jobId}.mp4`);
+    try {
+      fs.writeFileSync(inputPath, Buffer.alloc(0));
+      chunkUploads.set(jobId, { inputPath, outputPath, createdAt: Date.now() });
+      res.json({ jobId });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not initialize upload buffer.',
+      });
+    }
+  });
+
+  app.post('/api/transcode-upload/chunk/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{20}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid upload job ID.' });
+      return;
+    }
+    const session = chunkUploads.get(jobId);
+    if (!session || !fs.existsSync(session.inputPath)) {
+      res.status(404).json({ error: 'Upload session expired or not found.' });
+      return;
+    }
+    const ws = fs.createWriteStream(session.inputPath, { flags: 'a' });
+    let aborted = false;
+    req.on('aborted', () => {
+      aborted = true;
+      ws.destroy();
+    });
+    req.pipe(ws);
+    ws.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: `Chunk write error: ${err.message}` });
+      }
+    });
+    ws.on('finish', () => {
+      if (aborted || res.headersSent) return;
+      try {
+        const stat = fs.statSync(session.inputPath);
+        res.json({ ok: true, receivedBytes: stat.size });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Could not verify chunk size.',
+        });
+      }
+    });
+  });
+
+  app.post('/api/transcode-upload/finish/:jobId', express.json({ limit: '1mb' }), async (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{20}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid upload job ID.' });
+      return;
+    }
+    const session = chunkUploads.get(jobId);
+    chunkUploads.delete(jobId);
+    if (!session || !fs.existsSync(session.inputPath)) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+    try {
+      const stat = fs.statSync(session.inputPath);
+      if (stat.size < 1024) {
+        fs.unlink(session.inputPath, () => {});
+        res.status(400).json({ error: 'Uploaded video file is empty or too small.' });
+        return;
+      }
+      const { durationSec } = await runFfmpegTranscode(session.inputPath, session.outputPath);
+      fs.unlink(session.inputPath, () => {});
+      res.json({
+        id: jobId,
+        url: `/api/preview-media/${jobId}.mp4`,
+        durationSec,
+      });
+    } catch (err) {
+      fs.unlink(session.inputPath, () => {});
+      fs.unlink(session.outputPath, () => {});
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to transcode video format.',
+        });
+      }
     }
   });
 
