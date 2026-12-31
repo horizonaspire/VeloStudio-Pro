@@ -455,7 +455,17 @@ async function startServer() {
         const stashLabel = `velostudio-auto-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
         const stashRes = await runSafeProcess(
           'git',
-          ['stash', 'push', '-u', '-m', stashLabel],
+          [
+            '-c',
+            'user.name=VeloStudio Updater',
+            '-c',
+            'user.email=updater@velostudio.local',
+            'stash',
+            'push',
+            '-u',
+            '-m',
+            stashLabel,
+          ],
           cwd,
           20000
         );
