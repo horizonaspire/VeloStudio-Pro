@@ -361,6 +361,9 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState('Preparing compositor...');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [unavailableExportClips, setUnavailableExportClips] = useState<
+    Array<{ id: string; name: string; reason: string }>
+  >([]);
   const [disablePreviewDuringRender, setDisablePreviewDuringRender] = useState(true);
   const exportCancelRef = useRef(false);
   const activeRenderJobIdRef = useRef<string | null>(null);
@@ -654,25 +657,43 @@ export default function App() {
 
   // Universal FFmpeg server transcoder (chunked 6 MB upload -> portrait/landscape 1080p H.264 MP4)
   const transcodeFileToPlayableUrl = useCallback(
-    async (file: File, clipId: string, opts?: { isRear?: boolean; isOverlay?: boolean }) => {
+    async (
+      file: File,
+      clipId: string,
+      opts?: { isRear?: boolean; isOverlay?: boolean; siblingClipIds?: string[] }
+    ) => {
       if (transcodedClipSetRef.current.has(clipId)) return;
-      transcodedClipSetRef.current.add(clipId);
-      setTranscodingClipIds((prev) => (prev.includes(clipId) ? prev : [...prev, clipId]));
-      setClipStatusMap((prev) => ({
-        ...prev,
-        [clipId]: { phase: 'uploading', message: 'Preparing H.264 conversion…' },
-      }));
+      const allTargetIds = [clipId, ...(opts?.siblingClipIds ?? [])];
+      allTargetIds.forEach((id) => transcodedClipSetRef.current.add(id));
+      setTranscodingClipIds((prev) => {
+        const set = new Set(prev);
+        allTargetIds.forEach((id) => set.add(id));
+        return Array.from(set);
+      });
+      setClipStatusMap((prev) => {
+        const next = { ...prev };
+        allTargetIds.forEach((id) => {
+          next[id] = { phase: 'uploading', message: 'Preparing H.264 conversion…' };
+        });
+        return next;
+      });
       notify(`Optimizing "${file.name}" to universal H.264 MP4 for smooth preview...`);
 
       try {
         const data = await uploadAndTranscodeVideo(file, (statusText, phase) => {
-          setClipStatusMap((prev) => ({
-            ...prev,
-            [clipId]: { phase, message: statusText },
-          }));
+          setClipStatusMap((prev) => {
+            const next = { ...prev };
+            allTargetIds.forEach((id) => {
+              next[id] = { phase, message: statusText };
+            });
+            return next;
+          });
         });
 
         const vid = attachVideoElement(clipId, data.url, { isRear: opts?.isRear });
+        (opts?.siblingClipIds ?? []).forEach((sibId) => {
+          attachVideoElement(sibId, data.url, { isRear: false });
+        });
 
         const mergeServerMeta = (c: VideoClip): { clip: VideoClip; improved: boolean } => {
           const rankSrc = (s?: VideoClip['creationSource']) =>
@@ -737,8 +758,9 @@ export default function App() {
               };
             }
             let metaImproved = false;
+            const targetIdSet = new Set(allTargetIds);
             const mappedClips = prev.clips.map((c) => {
-              if (c.id !== clipId) return c;
+              if (!targetIdSet.has(c.id)) return c;
               const merged = mergeServerMeta(c);
               if (merged.improved) metaImproved = true;
               return {
@@ -793,8 +815,9 @@ export default function App() {
               };
             }
             let metaImproved = false;
+            const targetIdSet = new Set(allTargetIds);
             const mappedClips = prev.clips.map((c) => {
-              if (c.id !== clipId) return c;
+              if (!targetIdSet.has(c.id)) return c;
               const merged = mergeServerMeta(c);
               if (merged.improved) metaImproved = true;
               return { ...merged.clip, videoUrl: data.url };
@@ -813,24 +836,28 @@ export default function App() {
 
         setClipStatusMap((prev) => {
           const next = { ...prev };
-          delete next[clipId];
+          allTargetIds.forEach((id) => delete next[id]);
           return next;
         });
         setVideoFrameTick((t) => (t + 1) % 1_000_000);
         notify(`Ready! "${file.name}" converted to universal H.264 MP4.`);
       } catch (err) {
-        transcodedClipSetRef.current.delete(clipId);
+        allTargetIds.forEach((id) => transcodedClipSetRef.current.delete(id));
         const errMsg =
           err instanceof Error
             ? err.message
             : 'Could not convert video format on server.';
-        setClipStatusMap((prev) => ({
-          ...prev,
-          [clipId]: { phase: 'error', message: errMsg },
-        }));
+        setClipStatusMap((prev) => {
+          const next = { ...prev };
+          allTargetIds.forEach((id) => {
+            next[id] = { phase: 'error', message: errMsg };
+          });
+          return next;
+        });
         notify(`Format fix failed: ${errMsg}`);
       } finally {
-        setTranscodingClipIds((prev) => prev.filter((id) => id !== clipId));
+        const targetIdSet = new Set(allTargetIds);
+        setTranscodingClipIds((prev) => prev.filter((id) => !targetIdSet.has(id)));
       }
     },
     [attachVideoElement, notify, setProject, totalDurationSec]
@@ -2178,36 +2205,59 @@ export default function App() {
   };
 
   const handleRelinkClipFile = (clipId: string, file: File) => {
-    rawFileMapRef.current.set(clipId, file);
-    transcodedClipSetRef.current.delete(clipId);
+    const currentClip = project.clips.find((c) => c.id === clipId);
+    const oldUrl = currentClip?.videoUrl || '';
+    // Also relink any sibling split segments that pointed to the exact same expired/broken URL
+    const siblingClipIds =
+      oldUrl && oldUrl.includes('/api/preview-media/')
+        ? project.clips
+            .filter((c) => c.id !== clipId && c.sourceType === 'file' && c.videoUrl === oldUrl)
+            .map((c) => c.id)
+        : [];
+    const allIds = [clipId, ...siblingClipIds];
+    const allIdSet = new Set(allIds);
+
+    allIds.forEach((id) => {
+      rawFileMapRef.current.set(id, file);
+      transcodedClipSetRef.current.delete(id);
+    });
     setClipStatusMap((prev) => {
       const next = { ...prev };
-      delete next[clipId];
+      allIds.forEach((id) => delete next[id]);
       return next;
     });
+    setUnavailableExportClips((prev) => {
+      const remaining = prev.filter((u) => !allIdSet.has(u.id));
+      if (remaining.length === 0) setExportError(null);
+      return remaining;
+    });
+
     const url = URL.createObjectURL(file);
+    // Immediately attach local Blob video element so preview clears old 404/error state right away
+    allIds.forEach((id) => attachVideoElement(id, url));
+
     setProject((prev) => ({
       ...prev,
       clips: prev.clips.map((c) =>
-        c.id === clipId
+        allIdSet.has(c.id)
           ? {
               ...c,
-              name: file.name,
+              name: c.id === clipId ? file.name : c.name,
               videoUrl: url,
             }
           : c
       ),
     }));
 
-    // Immediately auto-fix format to universal H.264 MP4 right when the clip is relinked
-    void transcodeFileToPlayableUrl(file, clipId);
+    // Immediately auto-fix format to universal seek-friendly H.264 MP4 right when the clip is relinked
+    void transcodeFileToPlayableUrl(file, clipId, { siblingClipIds });
 
     // Immediately extract GoPro GPMF + QuickTime ISO date + GPS coordinates from the relinked file so FIT & Map lock accurately
     void readVideoSyncMetadata(file, 15).then((syncMeta) => {
       const liveRide = rideRef.current;
       setProject((prev) => {
         const withMeta = prev.clips.map((c) =>
-          c.id === clipId
+          allIdSet.has(c.id)
             ? {
                 ...c,
                 creationEpochMs: syncMeta.creationEpochMs,
@@ -5514,6 +5564,7 @@ export default function App() {
   const handleStartExport = async (opts: ExportOptions) => {
     setIsPlaying(false);
     setExportError(null);
+    setUnavailableExportClips([]);
     setDisablePreviewDuringRender(opts.disablePreviewDuringRender);
     isExportingRef.current = true;
     setIsExporting(true);
@@ -5535,10 +5586,10 @@ export default function App() {
       }
 
       const fileClips = project.clips.filter((c) => c.sourceType === 'file');
-      const brokenNames: string[] = [];
+      const brokenClips: Array<{ id: string; name: string; reason: string }> = [];
       for (const clip of fileClips) {
         if (!clip.videoUrl) {
-          brokenNames.push(clip.name);
+          brokenClips.push({ id: clip.id, name: clip.name, reason: 'missing local file' });
           continue;
         }
         let vid = videoElementsRef.current.get(clip.id);
@@ -5547,7 +5598,11 @@ export default function App() {
           try {
             const headRes = await fetch(clip.videoUrl, { method: 'HEAD' });
             if (!headRes.ok) {
-              brokenNames.push(`${clip.name} (cached file expired — click Relink)`);
+              brokenClips.push({
+                id: clip.id,
+                name: clip.name,
+                reason: 'cached file expired — click Relink',
+              });
               continue;
             }
             if (!vid || vid.error) {
@@ -5558,7 +5613,11 @@ export default function App() {
           }
         }
         if (!vid || vid.error) {
-          brokenNames.push(`${clip.name} (click Relink or Fix Format)`);
+          brokenClips.push({
+            id: clip.id,
+            name: clip.name,
+            reason: 'click Relink or Fix Format',
+          });
           continue;
         }
         if (vid.readyState < 2 || vid.videoWidth <= 0) {
@@ -5570,15 +5629,21 @@ export default function App() {
           }
           const ready = await waitForVideoReady(vid, 2, 6000);
           if (!ready || vid.error || vid.videoWidth <= 0) {
-            brokenNames.push(`${clip.name} (codec unreadable — click Fix Format or Relink)`);
+            brokenClips.push({
+              id: clip.id,
+              name: clip.name,
+              reason: 'codec unreadable — click Relink',
+            });
           }
         }
       }
 
-      if (brokenNames.length > 0) {
-        const msg = `Cannot export yet because ${brokenNames.length === 1 ? 'a clip is' : `${brokenNames.length} clips are`} unavailable: ${brokenNames.join(', ')}. Fix or relink ${brokenNames.length === 1 ? 'it' : 'them'} first so no blank/error screens appear in your exported video.`;
+      if (brokenClips.length > 0) {
+        const brokenList = brokenClips.map((b) => `${b.name} (${b.reason})`).join(', ');
+        const msg = `Cannot export yet because ${brokenClips.length === 1 ? 'a clip is' : `${brokenClips.length} clips are`} unavailable: ${brokenList}. Use the Relink button${brokenClips.length > 1 ? 's' : ''} below to re-select the original file${brokenClips.length > 1 ? 's' : ''} first.`;
+        setUnavailableExportClips(brokenClips);
         setExportError(msg);
-        notify(`Render stopped: ${brokenNames.length} clip(s) need relinking or format fix.`);
+        notify(`Render stopped: ${brokenClips.length} clip(s) need relinking.`);
         isExportingRef.current = false;
         setIsExporting(false);
         return;
@@ -7305,6 +7370,7 @@ export default function App() {
           importingVideoUrl={importingVideoUrl}
           onTranscodeClip={handleTranscodeClip}
           transcodingClipIds={transcodingClipIds}
+          clipStatusMap={clipStatusMap}
           onDetectBeats={handleDetectBeats}
           detectingBeats={detectingBeats}
           onApplyBeatSync={handleApplyBeatSync}
@@ -7373,6 +7439,9 @@ export default function App() {
           onTogglePreviewDuringExport={() =>
             setDisablePreviewDuringRender((prev) => !prev)
           }
+          onRelinkClipFile={handleRelinkClipFile}
+          onTranscodeClip={handleTranscodeClip}
+          transcodingClipIds={transcodingClipIds}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onSeek={(sec) => setPlayheadSec(sec)}
           onSetAspectRatio={(ar: AspectRatio) =>
@@ -7448,6 +7517,10 @@ export default function App() {
             }));
             setSelection(null);
           }}
+          onRelinkClipFile={handleRelinkClipFile}
+          onTranscodeClip={handleTranscodeClip}
+          transcodingClipIds={transcodingClipIds}
+          clipStatusMap={clipStatusMap}
           hasCopiedClip={hasCopiedClip}
           onCopyClip={handleCopyClip}
           onPasteClip={handlePasteClip}
@@ -7723,11 +7796,17 @@ export default function App() {
         progress={exportProgress}
         statusText={exportStatus}
         exportError={exportError}
-        onClearExportError={() => setExportError(null)}
+        unavailableClips={unavailableExportClips}
+        onRelinkClipFile={handleRelinkClipFile}
+        onClearExportError={() => {
+          setExportError(null);
+          setUnavailableExportClips([]);
+        }}
         disablePreviewDuringRender={disablePreviewDuringRender}
         onToggleDisablePreviewDuringRender={setDisablePreviewDuringRender}
         onClose={() => {
           setExportError(null);
+          setUnavailableExportClips([]);
           setExportModalOpen(false);
         }}
         onStartExport={handleStartExport}

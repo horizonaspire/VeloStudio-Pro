@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   Frame,
+  Link2,
   Maximize2,
   Minimize2,
   Pause,
@@ -18,6 +19,7 @@ import {
   Square,
   Tv,
   Type,
+  Wrench,
 } from 'lucide-react';
 import {
   renderHudLayer,
@@ -83,6 +85,9 @@ interface PreviewStageProps {
   exportProgress?: number;
   exportStatus?: string;
   onTogglePreviewDuringExport?: () => void;
+  onRelinkClipFile?: (clipId: string, file: File) => void;
+  onTranscodeClip?: (clipId: string) => void;
+  transcodingClipIds?: string[];
 }
 
 function formatTimecode(sec: number): string {
@@ -127,7 +132,12 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   exportProgress = 0,
   exportStatus = '',
   onTogglePreviewDuringExport,
+  onRelinkClipFile,
+  onTranscodeClip,
+  transcodingClipIds = [],
 }) => {
+  const stageRelinkInputRef = useRef<HTMLInputElement>(null);
+  const relinkClipIdRef = useRef<string | null>(null);
   const stageContainerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hitBoxesRef = useRef<StageHitBox[]>([]);
@@ -842,6 +852,76 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             )}
           </div>
         )}
+
+        {!previewPausedForExport && (() => {
+          const inCard =
+            (introDuration > 0 && playheadSec < introDuration) ||
+            (outroDuration > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec) ||
+            (mvrDuration > 0 && playheadSec >= mvrStartSec && playheadSec <= mvrEndSec);
+          if (inCard || !onRelinkClipFile) return null;
+          const activePl =
+            rawRideTimelineSec >= 0
+              ? placements.find(
+                  (p) => rawRideTimelineSec >= p.timelineStartSec && rawRideTimelineSec < p.timelineEndSec
+                )
+              : undefined;
+          const activeClip = activePl?.clip;
+          if (!activeClip || activeClip.sourceType !== 'file') return null;
+          const isTranscoding = transcodingClipIds.includes(activeClip.id);
+          if (isTranscoding) return null;
+          const vidEl = videoElementsRef.current.get(activeClip.id);
+          const status = clipStatusMap?.[activeClip.id];
+          const needsRelink =
+            !activeClip.videoUrl ||
+            !vidEl ||
+            Boolean(vidEl.error) ||
+            status?.phase === 'error' ||
+            (vidEl.readyState < 2 && vidEl.networkState === HTMLMediaElement.NETWORK_NO_SOURCE);
+          if (!needsRelink) return null;
+          return (
+            <div className="absolute bottom-7 left-1/2 -translate-x-1/2 flex flex-wrap items-center justify-center gap-2 rounded-lg border border-amber-400/50 bg-[#11151E]/95 px-3.5 py-2 shadow-2xl backdrop-blur-xs">
+              <span className="max-w-[200px] truncate text-xs font-medium text-amber-200">
+                {activeClip.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  relinkClipIdRef.current = activeClip.id;
+                  stageRelinkInputRef.current?.click();
+                }}
+                className="flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Relink Video File
+              </button>
+              {onTranscodeClip && activeClip.videoUrl && status?.phase !== 'error' && (
+                <button
+                  type="button"
+                  onClick={() => onTranscodeClip(activeClip.id)}
+                  className="flex items-center gap-1 rounded-md border border-sky-400/50 bg-sky-500/20 px-2.5 py-1.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 transition-colors"
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  Fix Format
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
+        <input
+          ref={stageRelinkInputRef}
+          type="file"
+          accept="video/*,.mov,.mp4,.m4v,.mkv,.webm"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f && relinkClipIdRef.current && onRelinkClipFile) {
+              onRelinkClipFile(relinkClipIdRef.current, f);
+            }
+            relinkClipIdRef.current = null;
+            e.target.value = '';
+          }}
+        />
 
         {!previewPausedForExport && (activeTool === 'text' || activeTool === 'tracker') && (
           <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded border border-white/15 bg-[#111317]/90 px-3 py-1 text-[11px] font-medium text-slate-100">

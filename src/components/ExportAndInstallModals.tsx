@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -12,6 +12,7 @@ import {
   Film,
   HardDrive,
   Laptop,
+  Link2,
   Loader2,
   MonitorDown,
   Package,
@@ -63,6 +64,8 @@ interface ExportModalProps {
   progress: number; // 0..1
   statusText: string;
   exportError?: string | null;
+  unavailableClips?: Array<{ id: string; name: string; reason: string }>;
+  onRelinkClipFile?: (clipId: string, file: File) => void;
   onClearExportError?: () => void;
   disablePreviewDuringRender: boolean;
   onToggleDisablePreviewDuringRender: (disabled: boolean) => void;
@@ -81,6 +84,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   progress,
   statusText,
   exportError,
+  unavailableClips = [],
+  onRelinkClipFile,
   onClearExportError,
   disablePreviewDuringRender,
   onToggleDisablePreviewDuringRender,
@@ -100,6 +105,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [ffmpegInstallMsg, setFfmpegInstallMsg] = useState<string | null>(null);
   const [copiedError, setCopiedError] = useState(false);
+  const modalRelinkInputRef = useRef<HTMLInputElement>(null);
+  const modalRelinkClipIdRef = useRef<string | null>(null);
 
   const fetchGpuStatus = async (refresh = false) => {
     setLoadingGpu(true);
@@ -562,6 +569,43 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </button>
                 )}
               </div>
+              {unavailableClips.length > 0 && onRelinkClipFile && (
+                <div className="space-y-1.5 rounded border border-amber-400/40 bg-amber-500/10 p-2.5">
+                  <div className="text-[11px] font-semibold text-amber-200">
+                    Relink unavailable clip{unavailableClips.length > 1 ? 's' : ''} right here:
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {unavailableClips.map((uc) => (
+                      <button
+                        key={uc.id}
+                        type="button"
+                        onClick={() => {
+                          modalRelinkClipIdRef.current = uc.id;
+                          modalRelinkInputRef.current?.click();
+                        }}
+                        className="flex items-center gap-1.5 rounded bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 transition-colors"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        Relink {uc.name}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    ref={modalRelinkInputRef}
+                    type="file"
+                    accept="video/*,.mov,.mp4,.m4v,.mkv,.webm"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f && modalRelinkClipIdRef.current) {
+                        onRelinkClipFile(modalRelinkClipIdRef.current, f);
+                      }
+                      modalRelinkClipIdRef.current = null;
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
                 <button
                   type="button"

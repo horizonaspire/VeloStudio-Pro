@@ -126,6 +126,7 @@ interface LeftDockProps {
   importingVideoUrl?: boolean;
   onTranscodeClip: (clipId: string) => void;
   transcodingClipIds?: string[];
+  clipStatusMap?: Record<string, { phase: 'uploading' | 'converting' | 'error'; message: string }>;
   onDetectBeats: (bpmOverride?: number) => void;
   detectingBeats?: boolean;
   onApplyBeatSync: (mode: 'snap-cuts' | 'speed-ramps') => void;
@@ -525,6 +526,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   importingVideoUrl = false,
   onTranscodeClip,
   transcodingClipIds = [],
+  clipStatusMap = {},
   onDetectBeats,
   detectingBeats = false,
   onApplyBeatSync,
@@ -1491,14 +1493,16 @@ export const LeftDock: React.FC<LeftDockProps> = ({
             </div>
             <div className="space-y-1.5">
               {project.clips.map((c, idx) => {
-                const isOffline = c.sourceType === 'file' && !c.videoUrl;
+                const statusEntry = clipStatusMap[c.id];
+                const hasError = statusEntry?.phase === 'error';
+                const isOffline = c.sourceType === 'file' && (!c.videoUrl || hasError);
                 const isTranscoding = transcodingClipIds.includes(c.id);
                 return (
                   <div
                     key={c.id}
                     className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs ${
                       isOffline
-                        ? 'border-amber-500/45 bg-amber-500/10'
+                        ? 'border-amber-500/50 bg-amber-500/10'
                         : isTranscoding
                         ? 'border-sky-500/45 bg-sky-500/10'
                         : 'border-white/[0.07] bg-[#14171D]'
@@ -1508,38 +1512,54 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                       <div className="truncate font-medium text-slate-200">
                         {idx + 1}. {c.name}
                       </div>
-                      <div className="font-mono-tabular text-[10px] text-slate-500">
+                      <div
+                        className={`font-mono-tabular text-[10px] truncate ${
+                          isOffline ? 'text-amber-300' : 'text-slate-500'
+                        }`}
+                      >
                         {isTranscoding
-                          ? 'Converting to universal H.264 MP4...'
+                          ? statusEntry?.message || 'Converting to universal H.264 MP4...'
                           : isOffline
-                          ? 'Offline local file — click Relink'
+                          ? statusEntry?.message || 'Offline local file — click Relink'
                           : `${((c.trimEndSec - c.trimStartSec) / c.speedMultiplier).toFixed(1)}s · ${c.speedMultiplier}x · ${c.colorLook}`}
                       </div>
                     </div>
-                    {isOffline ? (
-                      <button
-                        onClick={() => {
-                          setRelinkTargetClipId(c.id);
-                          relinkInputRef.current?.click();
-                        }}
-                        className="shrink-0 rounded border border-amber-400/60 bg-amber-500/20 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/35"
-                      >
-                        Relink
-                      </button>
-                    ) : c.sourceType === 'file' ? (
-                      <button
-                        disabled={isTranscoding}
-                        onClick={() => onTranscodeClip(c.id)}
-                        className="flex shrink-0 items-center gap-1 rounded border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
-                        title="Re-encode this video to universal H.264 MP4 if preview won't play"
-                      >
-                        {isTranscoding ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Wrench className="h-3 w-3" />
+                    {c.sourceType === 'file' ? (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={isTranscoding}
+                          onClick={() => {
+                            setRelinkTargetClipId(c.id);
+                            relinkInputRef.current?.click();
+                          }}
+                          className={`flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                            isOffline
+                              ? 'border-amber-400/70 bg-amber-500/25 text-amber-100 hover:bg-amber-500/40'
+                              : 'border-white/15 bg-[#1B1F27] text-slate-200 hover:border-amber-400/50 hover:text-amber-200'
+                          }`}
+                          title="Re-select the original video file from your computer and re-convert it"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          Relink
+                        </button>
+                        {!isOffline && (
+                          <button
+                            type="button"
+                            disabled={isTranscoding}
+                            onClick={() => onTranscodeClip(c.id)}
+                            className="flex shrink-0 items-center gap-1 rounded border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                            title="Re-encode this video to universal H.264 MP4 if preview won't play"
+                          >
+                            {isTranscoding ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Wrench className="h-3 w-3" />
+                            )}
+                            {isTranscoding ? 'Fixing...' : 'Fix'}
+                          </button>
                         )}
-                        {isTranscoding ? 'Fixing...' : 'Fix Format'}
-                      </button>
+                      </div>
                     ) : null}
                   </div>
                 );

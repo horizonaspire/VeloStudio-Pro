@@ -10,6 +10,8 @@ import {
   Flag,
   Image as ImageIcon,
   Layers,
+  Link2,
+  Loader2,
   MapPin,
   Plus,
   RotateCcw,
@@ -22,6 +24,7 @@ import {
   Upload,
   Volume2,
   Wind,
+  Wrench,
   Clock,
   Mountain,
   Play,
@@ -86,6 +89,10 @@ interface RightInspectorProps {
   onClearSelection: () => void;
   onUpdateClip: (clipId: string, patch: Partial<VideoClip>) => void;
   onDeleteClip: (clipId: string) => void;
+  onRelinkClipFile?: (clipId: string, file: File) => void;
+  onTranscodeClip?: (clipId: string) => void;
+  transcodingClipIds?: string[];
+  clipStatusMap?: Record<string, { phase: 'uploading' | 'converting' | 'error'; message: string }>;
   hasCopiedClip: boolean;
   onCopyClip: (clipId?: string) => void;
   onPasteClip: () => void;
@@ -177,6 +184,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onClearSelection,
   onUpdateClip,
   onDeleteClip,
+  onRelinkClipFile,
+  onTranscodeClip,
+  transcodingClipIds = [],
+  clipStatusMap = {},
   hasCopiedClip,
   onCopyClip,
   onPasteClip,
@@ -228,6 +239,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const mvrPhotoInputRef = useRef<HTMLInputElement>(null);
   const introBgInputRef = useRef<HTMLInputElement>(null);
   const clipFitInputRef = useRef<HTMLInputElement>(null);
+  const clipRelinkInputRef = useRef<HTMLInputElement>(null);
   const [newRosterRider, setNewRosterRider] = useState('');
 
   const selectedClip =
@@ -755,6 +767,63 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   Paste (Ctrl+V)
                 </button>
               </div>
+
+              {selectedClip.sourceType === 'file' && (onRelinkClipFile || onTranscodeClip) && (
+                <div className="mt-2 space-y-1.5">
+                  <input
+                    ref={clipRelinkInputRef}
+                    type="file"
+                    accept="video/*,.mov,.mp4,.m4v,.mkv,.webm"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f && onRelinkClipFile) {
+                        onRelinkClipFile(selectedClip.id, f);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                  {clipStatusMap[selectedClip.id]?.phase === 'error' && (
+                    <div className="rounded border border-amber-500/45 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
+                      {clipStatusMap[selectedClip.id]?.message}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onRelinkClipFile && (
+                      <button
+                        type="button"
+                        disabled={transcodingClipIds.includes(selectedClip.id)}
+                        onClick={() => clipRelinkInputRef.current?.click()}
+                        className={`flex items-center justify-center gap-1.5 rounded border px-2 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                          !selectedClip.videoUrl || clipStatusMap[selectedClip.id]?.phase === 'error'
+                            ? 'border-amber-400/70 bg-amber-500/25 text-amber-100 hover:bg-amber-500/40'
+                            : 'border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        }`}
+                        title="Pick the original video file from your computer to relink & re-convert"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        Relink Video
+                      </button>
+                    )}
+                    {onTranscodeClip && (
+                      <button
+                        type="button"
+                        disabled={transcodingClipIds.includes(selectedClip.id)}
+                        onClick={() => onTranscodeClip(selectedClip.id)}
+                        className="flex items-center justify-center gap-1.5 rounded border border-sky-400/40 bg-sky-500/15 px-2 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 transition-colors"
+                        title="Re-convert this clip to seek-friendly H.264 MP4"
+                      >
+                        {transcodingClipIds.includes(selectedClip.id) ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Wrench className="h-3 w-3" />
+                        )}
+                        {transcodingClipIds.includes(selectedClip.id) ? 'Fixing...' : 'Fix Format'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Per-Clip FIT Telemetry & Map Position Sync */}
