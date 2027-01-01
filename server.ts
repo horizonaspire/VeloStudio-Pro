@@ -380,14 +380,15 @@ function releaseServerFfmpegSlot() {
   if (next) next();
 }
 
-// Cleanup old cached preview videos (> 3 hours old)
+// Cleanup old cached preview videos (> 14 days unused) so multi-day projects never lose clips mid-edit
 function pruneOldCacheFiles() {
   try {
     const now = Date.now();
+    const maxAgeMs = 14 * 24 * 60 * 60 * 1000;
     for (const file of fs.readdirSync(CACHE_DIR)) {
       const fp = path.join(CACHE_DIR, file);
       const st = fs.statSync(fp);
-      if (now - st.mtimeMs > 3 * 60 * 60 * 1000) {
+      if (now - st.mtimeMs > maxAgeMs) {
         fs.unlinkSync(fp);
       }
     }
@@ -481,9 +482,29 @@ async function runFfmpegTranscode(
         // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and normalizes 10-bit HDR MOV/HEVC
         const scaleFilter =
           "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))':flags=lanczos,format=yuv420p";
+        // Short 1-second GOP (-g 30) and zero B-frames (-bf 0) enable instant, zero-stutter single-frame seeking during scrubbing & export
         const videoCodecArgs = useNvenc
-          ? ['-c:v', 'h264_nvenc', '-preset', 'medium', '-rc', 'vbr', '-cq', '23', '-bf', '0', '-b:v', '0']
-          : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-profile:v', 'high', '-level', '4.2'];
+          ? ['-c:v', 'h264_nvenc', '-preset', 'medium', '-rc', 'vbr', '-cq', '23', '-bf', '0', '-g', '30', '-b:v', '0']
+          : [
+              '-c:v',
+              'libx264',
+              '-preset',
+              'ultrafast',
+              '-crf',
+              '23',
+              '-profile:v',
+              'high',
+              '-level',
+              '4.2',
+              '-bf',
+              '0',
+              '-g',
+              '30',
+              '-keyint_min',
+              '30',
+              '-sc_threshold',
+              '0',
+            ];
 
         const args = [
           '-y',
@@ -1330,11 +1351,31 @@ async function startServer() {
 
     const stat = fs.statSync(filePath);
     const total = stat.size;
+    // Touch mtime opportunistically (at most once per hour) so active project clips stay fresh in cache
+    if (Date.now() - stat.mtimeMs > 60 * 60 * 1000) {
+      try {
+        const nowDate = new Date();
+        fs.utimesSync(filePath, nowDate, nowDate);
+      } catch {
+        // ignore utimes errors on read-only filesystems
+      }
+    }
     const range = req.headers.range;
 
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=3600');
+
+    const pipeSafely = (stream: fs.ReadStream) => {
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500);
+        res.end();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    };
 
     if (range) {
       const match = range.match(/bytes=(\d+)-(\d*)/);
@@ -1348,13 +1389,13 @@ async function startServer() {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
         res.setHeader('Content-Length', String(end - start + 1));
-        fs.createReadStream(filePath, { start, end }).pipe(res);
+        pipeSafely(fs.createReadStream(filePath, { start, end }));
         return;
       }
     }
 
     res.setHeader('Content-Length', String(total));
-    fs.createReadStream(filePath).pipe(res);
+    pipeSafely(fs.createReadStream(filePath));
   });
 
   // =================== HARDWARE GPU & FRAME-ACCURATE CFR MP4 RENDER API ===================

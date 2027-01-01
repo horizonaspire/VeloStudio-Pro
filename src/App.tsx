@@ -357,6 +357,7 @@ export default function App() {
 
   // Export state
   const [isExporting, setIsExporting] = useState(false);
+  const isExportingRef = useRef(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState('Preparing compositor...');
   const [exportError, setExportError] = useState<string | null>(null);
@@ -562,13 +563,17 @@ export default function App() {
 
       let lastBump = 0;
       const bumpFrame = () => {
+        if (isExportingRef.current) return;
         const now = performance.now();
         if (now - lastBump > 28) {
           lastBump = now;
           setVideoFrameTick((t) => (t + 1) % 1_000_000);
         }
       };
-      const bumpImmediate = () => setVideoFrameTick((t) => (t + 1) % 1_000_000);
+      const bumpImmediate = () => {
+        if (isExportingRef.current) return;
+        setVideoFrameTick((t) => (t + 1) % 1_000_000);
+      };
 
       // Wake Chromium's hardware video decoder immediately when metadata arrives
       vid.addEventListener('loadedmetadata', () => {
@@ -583,6 +588,13 @@ export default function App() {
       });
 
       vid.addEventListener('loadeddata', () => {
+        // Clear any stale error banner once real frames decode
+        setClipStatusMap((prev) => {
+          if (!prev[clipId] || prev[clipId].phase !== 'error') return prev;
+          const next = { ...prev };
+          delete next[clipId];
+          return next;
+        });
         // Nudge first decoded frame onto the GPU decoder surface
         if (vid.currentTime === 0 && vid.duration > 0.1) {
           try {
@@ -597,6 +609,18 @@ export default function App() {
       vid.addEventListener('seeked', bumpImmediate);
       vid.addEventListener('playing', bumpImmediate);
       vid.addEventListener('timeupdate', bumpFrame);
+      vid.addEventListener('error', () => {
+        if (url.includes('/api/preview-media/')) {
+          setClipStatusMap((prev) => ({
+            ...prev,
+            [clipId]: {
+              phase: 'error',
+              message: 'Cached preview file expired or missing — click Relink Video on this clip.',
+            },
+          }));
+        }
+        bumpImmediate();
+      });
 
       // Use requestVideoFrameCallback when available for silky-smooth canvas frame updates
       const rVfcVid = vid as HTMLVideoElement & {
@@ -871,6 +895,7 @@ export default function App() {
 
   // Sync real HTMLVideoElements + Rear Cam + Music playback with 4-phase playhead
   useEffect(() => {
+    if (isExporting) return;
     const inIntroSlateSync = introDurationSec > 0 && playheadSec < introDurationSec;
     const inOutroSync =
       outroDurationSec > 0 && playheadSec >= outroStartSec && playheadSec <= outroEndSec;
@@ -5368,10 +5393,43 @@ export default function App() {
   };
 
   // =================== FRAME-ACCURATE CFR HARDWARE MP4 & BROWSER EXPORT ENGINE ===================
+  const waitForVideoReady = async (vEl: HTMLVideoElement, minReadyState = 2, timeoutMs = 5000): Promise<boolean> => {
+    if (!vEl || vEl.error) return false;
+    if (vEl.readyState >= minReadyState && (minReadyState < 2 || vEl.videoWidth > 0)) return true;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        vEl.removeEventListener('loadedmetadata', check);
+        vEl.removeEventListener('loadeddata', check);
+        vEl.removeEventListener('canplay', check);
+        vEl.removeEventListener('error', onErr);
+        resolve(ok);
+      };
+      const check = () => {
+        if (vEl.readyState >= minReadyState && (minReadyState < 2 || vEl.videoWidth > 0)) {
+          done(true);
+        }
+      };
+      const onErr = () => done(false);
+      const timer = window.setTimeout(() => done(vEl.readyState >= minReadyState && vEl.videoWidth > 0), timeoutMs);
+      vEl.addEventListener('loadedmetadata', check);
+      vEl.addEventListener('loadeddata', check);
+      vEl.addEventListener('canplay', check);
+      vEl.addEventListener('error', onErr, { once: true });
+    });
+  };
+
   const seekVideoToExactTime = async (vEl: HTMLVideoElement, targetSec: number): Promise<void> => {
-    if (!vEl || vEl.readyState < 1) return;
+    if (!vEl || vEl.error) return;
+    if (vEl.readyState < 1) {
+      const gotMeta = await waitForVideoReady(vEl, 1, 4000);
+      if (!gotMeta) return;
+    }
     const dur = Number.isFinite(vEl.duration) && vEl.duration > 0 ? vEl.duration : targetSec + 1;
-    const clamped = Math.max(0, Math.min(Math.max(0, dur - 0.01), targetSec));
+    const clamped = Math.max(0, Math.min(Math.max(0, dur - 0.015), targetSec));
     if (!vEl.paused) {
       try {
         vEl.pause();
@@ -5379,7 +5437,7 @@ export default function App() {
         // ignore
       }
     }
-    if (Math.abs(vEl.currentTime - clamped) <= 0.002 && vEl.readyState >= 2) {
+    if (!vEl.seeking && Math.abs(vEl.currentTime - clamped) <= 0.002 && vEl.readyState >= 2) {
       return;
     }
 
@@ -5390,18 +5448,26 @@ export default function App() {
         settled = true;
         clearTimeout(timer);
         vEl.removeEventListener('seeked', onSeeked);
+        vEl.removeEventListener('canplay', onFrameReady);
+        vEl.removeEventListener('loadeddata', onFrameReady);
         vEl.removeEventListener('error', done);
         resolve();
       };
-      const onSeeked = () => {
-        // Allow one micro-tick / decoded frame presentation if available
-        if (typeof (vEl as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }).requestVideoFrameCallback === 'function' && vEl.readyState < 2) {
-          (vEl as HTMLVideoElement & { requestVideoFrameCallback: (cb: () => void) => number }).requestVideoFrameCallback(() => done());
-        } else {
+      const onFrameReady = () => {
+        if (!vEl.seeking && vEl.readyState >= 2) {
           done();
         }
       };
-      const timer = window.setTimeout(done, 280);
+      const onSeeked = () => {
+        if (vEl.readyState >= 2 && !vEl.seeking) {
+          done();
+        } else {
+          vEl.addEventListener('canplay', onFrameReady);
+          vEl.addEventListener('loadeddata', onFrameReady);
+        }
+      };
+      // Generous 5s safety ceiling so long-GOP 1080p seeks NEVER time out early and paint duplicate/stale frames
+      const timer = window.setTimeout(done, 5000);
       vEl.addEventListener('seeked', onSeeked, { once: true });
       vEl.addEventListener('error', done, { once: true });
       try {
@@ -5449,11 +5515,77 @@ export default function App() {
     setIsPlaying(false);
     setExportError(null);
     setDisablePreviewDuringRender(opts.disablePreviewDuringRender);
+    isExportingRef.current = true;
     setIsExporting(true);
     setExportProgress(0);
-    setExportStatus('Initializing frame-accurate video compositor...');
+    setExportStatus('Verifying all video clips are ready for smooth export...');
     exportCancelRef.current = false;
     activeRenderJobIdRef.current = null;
+
+    // Pre-Flight Readiness Check: prevent baking "Converting codec" or blank frames into an exported video!
+    if (opts.mode === 'composited') {
+      if (transcodingClipIds.length > 0) {
+        const msg =
+          'One or more video clips are still converting to H.264 MP4. Wait for conversion to finish, then click Render & Save Video.';
+        setExportError(msg);
+        notify(`Render blocked: ${msg}`);
+        isExportingRef.current = false;
+        setIsExporting(false);
+        return;
+      }
+
+      const fileClips = project.clips.filter((c) => c.sourceType === 'file');
+      const brokenNames: string[] = [];
+      for (const clip of fileClips) {
+        if (!clip.videoUrl) {
+          brokenNames.push(clip.name);
+          continue;
+        }
+        let vid = videoElementsRef.current.get(clip.id);
+        // If server-cached clip errored or wasn't attached, verify if cache file still exists on server
+        if (clip.videoUrl.includes('/api/preview-media/')) {
+          try {
+            const headRes = await fetch(clip.videoUrl, { method: 'HEAD' });
+            if (!headRes.ok) {
+              brokenNames.push(`${clip.name} (cached file expired — click Relink)`);
+              continue;
+            }
+            if (!vid || vid.error) {
+              vid = attachVideoElement(clip.id, clip.videoUrl);
+            }
+          } catch {
+            // ignore HEAD failure; fall through to readyState check
+          }
+        }
+        if (!vid || vid.error) {
+          brokenNames.push(`${clip.name} (click Relink or Fix Format)`);
+          continue;
+        }
+        if (vid.readyState < 2 || vid.videoWidth <= 0) {
+          setExportStatus(`Preparing clip "${clip.name}" for export...`);
+          try {
+            if (vid.readyState === 0) vid.load();
+          } catch {
+            // ignore
+          }
+          const ready = await waitForVideoReady(vid, 2, 6000);
+          if (!ready || vid.error || vid.videoWidth <= 0) {
+            brokenNames.push(`${clip.name} (codec unreadable — click Fix Format or Relink)`);
+          }
+        }
+      }
+
+      if (brokenNames.length > 0) {
+        const msg = `Cannot export yet because ${brokenNames.length === 1 ? 'a clip is' : `${brokenNames.length} clips are`} unavailable: ${brokenNames.join(', ')}. Fix or relink ${brokenNames.length === 1 ? 'it' : 'them'} first so no blank/error screens appear in your exported video.`;
+        setExportError(msg);
+        notify(`Render stopped: ${brokenNames.length} clip(s) need relinking or format fix.`);
+        isExportingRef.current = false;
+        setIsExporting(false);
+        return;
+      }
+    }
+
+    setExportStatus('Initializing frame-accurate video compositor...');
 
     const w =
       project.aspectRatio === '9:16'
@@ -5497,6 +5629,7 @@ export default function App() {
     exportCanvas.height = h;
     const ctx = exportCanvas.getContext('2d');
     if (!ctx) {
+      isExportingRef.current = false;
       setIsExporting(false);
       return;
     }
@@ -5538,7 +5671,11 @@ export default function App() {
         : project.aspectRatio.replace(':', 'x');
     const baseFileName = `${project.name.replace(/[^a-z0-9-_]+/gi, '_')}_${suffix}`;
 
-    const drawCompositedFrameAt = (tSec: number) => {
+    const drawCompositedFrameAt = (
+      tSec: number,
+      videoMapOverride?: Map<string, HTMLVideoElement>
+    ) => {
+      const activeVideoMap = videoMapOverride ?? videoElementsRef.current;
       const inIntroSlate = exportIntroDur > 0 && tSec < exportIntroDur;
       const inOutro =
         exportOutroDur > 0 && tSec >= exportOutroStart && tSec <= exportOutroEnd;
@@ -5573,9 +5710,10 @@ export default function App() {
         timelineSec: rawRideSec,
         clips: project.clips,
         v1Visible: project.trackMeta.v1Visible,
-        videoElements: videoElementsRef.current,
+        videoElements: activeVideoMap,
         chromaKeyMode: opts.mode === 'chroma-key',
         transparentMode: opts.mode === 'transparent-alpha',
+        isExporting: true,
       });
 
       if (inMvrCard && project.mvrCard) {
@@ -5607,7 +5745,7 @@ export default function App() {
           height: h,
           timelineSec: rawRideSec,
           overlayVideos: project.overlayVideoClips,
-          videoElements: videoElementsRef.current,
+          videoElements: activeVideoMap,
           v1Visible: project.trackMeta.v1Visible,
           chromaKeyMode: opts.mode === 'chroma-key',
           transparentMode: opts.mode === 'transparent-alpha',
@@ -5746,12 +5884,155 @@ export default function App() {
       if (serverStartFailure) {
         setExportError(serverStartFailure);
         notify(`Render failed: ${serverStartFailure}`);
+        isExportingRef.current = false;
         setIsExporting(false);
         setExportProgress(0);
         return;
       }
 
       if (canUseServerRender && jobId) {
+        // Dedicated local Blob-backed <video> pool for Path A export: eliminates HTTP Range stalls & server contention during seeking!
+        const exportVideoMap = new Map<string, HTMLVideoElement>(videoElementsRef.current);
+        const ownedExportVideos = new Map<string, { el: HTMLVideoElement; blobUrl: string }>();
+
+        const ensureExportVideoForClip = async (clip: VideoClip): Promise<HTMLVideoElement | undefined> => {
+          if (clip.sourceType !== 'file' || !clip.videoUrl) return undefined;
+          const existingOwned = ownedExportVideos.get(clip.id);
+          if (existingOwned) return existingOwned.el;
+
+          // Load server-backed /api/preview-media/... clip once into local Blob memory for instant, jitter-free seeking
+          if (clip.videoUrl.includes('/api/preview-media/')) {
+            try {
+              const resp = await fetch(clip.videoUrl);
+              if (resp.ok) {
+                const blob = await resp.blob();
+                const blobUrl = URL.createObjectURL(blob);
+                const el = document.createElement('video');
+                el.playsInline = true;
+                el.muted = true;
+                el.preload = 'auto';
+                el.style.width = '16px';
+                el.style.height = '9px';
+                el.src = blobUrl;
+                if (videoPoolRef.current) {
+                  videoPoolRef.current.appendChild(el);
+                }
+                el.load();
+                const ready = await waitForVideoReady(el, 2, 6000);
+                if (ready && !el.error && el.videoWidth > 0) {
+                  ownedExportVideos.set(clip.id, { el, blobUrl });
+                  exportVideoMap.set(clip.id, el);
+                  return el;
+                }
+                // Fallback if temporary element couldn't decode
+                try {
+                  el.removeAttribute('src');
+                  el.load();
+                  el.remove();
+                } catch {
+                  // ignore
+                }
+                URL.revokeObjectURL(blobUrl);
+              }
+            } catch {
+              // Fallback to live video element below
+            }
+          }
+          return exportVideoMap.get(clip.id);
+        };
+
+        const releaseFinishedExportVideos = (currentRideSec: number) => {
+          for (const pl of placements) {
+            // Release after the clip and any possible outgoing transition window have fully passed
+            const releaseAt = pl.timelineEndSec + (pl.clip.transitionDurationSec || 0) + 0.5;
+            if (currentRideSec > releaseAt && ownedExportVideos.has(pl.clip.id)) {
+              const owned = ownedExportVideos.get(pl.clip.id)!;
+              ownedExportVideos.delete(pl.clip.id);
+              try {
+                owned.el.pause();
+                owned.el.removeAttribute('src');
+                owned.el.load();
+                owned.el.remove();
+              } catch {
+                // ignore
+              }
+              URL.revokeObjectURL(owned.blobUrl);
+              const live = videoElementsRef.current.get(pl.clip.id);
+              if (live) exportVideoMap.set(pl.clip.id, live);
+              else exportVideoMap.delete(pl.clip.id);
+            }
+          }
+        };
+
+        const cleanupAllOwnedExportVideos = () => {
+          ownedExportVideos.forEach(({ el, blobUrl }) => {
+            try {
+              el.pause();
+              el.removeAttribute('src');
+              el.load();
+              el.remove();
+            } catch {
+              // ignore
+            }
+            URL.revokeObjectURL(blobUrl);
+          });
+          ownedExportVideos.clear();
+        };
+
+        // Pre-sort placements once for exact transition-window clip seeking
+        const orderedPlacements = [...placements].sort(
+          (a, b) => a.timelineStartSec - b.timelineStartSec
+        );
+        const getV1ClipsToSeekAt = (
+          tlSec: number
+        ): Array<{ clip: VideoClip; targetSrc: number }> => {
+          for (let i = 0; i < orderedPlacements.length - 1; i++) {
+            const curP = orderedPlacements[i];
+            const nextP = orderedPlacements[i + 1];
+            if (Math.abs(nextP.timelineStartSec - curP.timelineEndSec) > 0.15) continue;
+            if (curP.clip.transitionOut === 'cut' || curP.clip.transitionDurationSec <= 0) continue;
+            const maxSafeDur = Math.min(
+              curP.timelineDurationSec * 0.75,
+              nextP.timelineDurationSec * 0.75
+            );
+            const dur = Math.min(curP.clip.transitionDurationSec, maxSafeDur);
+            if (dur <= 0.02) continue;
+            const cutSec = curP.timelineEndSec;
+            const align = curP.clip.transitionAlignment ?? 'center';
+            const winStart =
+              align === 'start' ? cutSec : align === 'end' ? cutSec - dur : cutSec - dur / 2;
+            const winEnd = winStart + dur;
+            if (tlSec >= winStart && tlSec <= winEnd) {
+              const curSrc = Math.min(
+                curP.clip.trimEndSec,
+                Math.max(
+                  curP.clip.trimStartSec,
+                  curP.clip.trimStartSec + (tlSec - curP.timelineStartSec) * curP.clip.speedMultiplier
+                )
+              );
+              const nextSrc = Math.min(
+                nextP.clip.trimEndSec,
+                Math.max(
+                  nextP.clip.trimStartSec,
+                  nextP.clip.trimStartSec + Math.max(0, tlSec - nextP.timelineStartSec) * nextP.clip.speedMultiplier
+                )
+              );
+              return [
+                { clip: curP.clip, targetSrc: curSrc },
+                { clip: nextP.clip, targetSrc: nextSrc },
+              ];
+            }
+          }
+          const activeP = orderedPlacements.find(
+            (pl) => tlSec >= pl.timelineStartSec && tlSec < pl.timelineEndSec
+          );
+          if (!activeP) return [];
+          const targetSrc =
+            activeP.clip.trimStartSec +
+            (tlSec - activeP.timelineStartSec) * activeP.clip.speedMultiplier;
+          return [{ clip: activeP.clip, targetSrc }];
+        };
+
         try {
           // Pause all media elements so deterministic exact-frame stepping never fights real-time clocks
           videoElementsRef.current.forEach((v) => {
@@ -5870,29 +6151,23 @@ export default function App() {
             const rawRideSec = tSec - exportIntroDur;
             const vidTime = Math.max(0, Math.min(rawRideSec, totalDurationSec));
 
-            // Await exact decoded video frames for every active video element (eliminates choppiness!)
-            if (!inSlateOrEndCard) {
+            // Await exact decoded video frames for every active V1 (including BOTH clips during transitions!), overlay, & rear-cam video
+            if (!inSlateOrEndCard && rawRideSec >= 0) {
+              if (f % 30 === 0) {
+                releaseFinishedExportVideos(rawRideSec);
+              }
               const seekPromises: Promise<void>[] = [];
-              const activeP =
-                rawRideSec >= 0
-                  ? placements.find(
-                      (pl) => rawRideSec >= pl.timelineStartSec && rawRideSec < pl.timelineEndSec
-                    )
-                  : undefined;
-
-              if (activeP) {
-                const mainVid = videoElementsRef.current.get(activeP.clip.id);
-                if (mainVid) {
-                  const targetSrc =
-                    activeP.clip.trimStartSec +
-                    (vidTime - activeP.timelineStartSec) * activeP.clip.speedMultiplier;
-                  seekPromises.push(seekVideoToExactTime(mainVid, targetSrc));
+              const v1Targets = getV1ClipsToSeekAt(rawRideSec);
+              for (const item of v1Targets) {
+                const vidEl = await ensureExportVideoForClip(item.clip);
+                if (vidEl) {
+                  seekPromises.push(seekVideoToExactTime(vidEl, item.targetSrc));
                 }
               }
 
               for (const ovClip of project.overlayVideoClips ?? []) {
                 if (vidTime >= ovClip.startTimeSec && vidTime <= ovClip.endTimeSec) {
-                  const ovEl = videoElementsRef.current.get(ovClip.id);
+                  const ovEl = exportVideoMap.get(ovClip.id);
                   if (ovEl) {
                     const targetSrc = ovClip.trimStartSec + (vidTime - ovClip.startTimeSec);
                     seekPromises.push(seekVideoToExactTime(ovEl, targetSrc));
@@ -5920,7 +6195,7 @@ export default function App() {
               }
             }
 
-            drawCompositedFrameAt(tSec);
+            drawCompositedFrameAt(tSec, exportVideoMap);
 
             const jpegBytes = await canvasToJpegBytes(exportCanvas, opts.resolution === '4k' ? 0.91 : 0.93);
             frameBatch.push(jpegBytes);
@@ -6002,7 +6277,9 @@ export default function App() {
           setExportError(errMsg);
           notify(`Render failed: ${errMsg}`);
         } finally {
+          cleanupAllOwnedExportVideos();
           activeRenderJobIdRef.current = null;
+          isExportingRef.current = false;
           setIsExporting(false);
           setExportProgress(0);
         }
@@ -6015,6 +6292,7 @@ export default function App() {
       const msg = 'MediaRecorder is unavailable in this browser. Try Chrome or Edge on desktop.';
       setExportError(msg);
       notify(msg);
+      isExportingRef.current = false;
       setIsExporting(false);
       return;
     }
@@ -6337,6 +6615,7 @@ export default function App() {
       notify('Export cancelled.');
     }
 
+    isExportingRef.current = false;
     setIsExporting(false);
     setExportProgress(0);
   };

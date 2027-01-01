@@ -82,7 +82,8 @@ function drawSingleClip(
   height: number,
   videoElements: Map<string, HTMLVideoElement>,
   onAssetLoad?: () => void,
-  clipStatusMap?: Record<string, ClipTranscodeStatus>
+  clipStatusMap?: Record<string, ClipTranscodeStatus>,
+  isExporting = false
 ) {
   const look = COLOR_LOOK_OPTIONS.find((c) => c.id === clip.colorLook) ?? COLOR_LOOK_OPTIONS[0];
   const s4k = Math.min(width, height) / 720;
@@ -93,13 +94,9 @@ function drawSingleClip(
     ctx.filter = look.cssFilter;
   }
 
-  // Handlebar buzz micro-vibration vs stabilized smooth glide (scaled cleanly for 4K)
-  const vibAmp = (clip.stabilize ? 0.6 : 4.2) * s4k;
-  const shakeX = Math.sin(localSourceSec * 29.3) * vibAmp + Math.cos(localSourceSec * 17.1) * (vibAmp * 0.45);
-  const shakeY = Math.cos(localSourceSec * 33.7) * vibAmp;
-  const stabZoom = clip.stabilize ? 1.07 : 1.03;
-
   if (clip.sourceType === 'file' && clip.videoUrl) {
+    // Real camera footage: ZERO artificial frame-to-frame shake (only gentle crop zoom when stabilize is enabled)
+    const realZoom = clip.stabilize ? 1.04 : 1.0;
     const vid = videoElements.get(clip.id);
     if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
       drawCoverSource(
@@ -109,24 +106,21 @@ function drawSingleClip(
         vid.videoHeight,
         width,
         height,
-        stabZoom,
-        shakeX,
-        shakeY
+        realZoom,
+        0,
+        0
       );
       captureVideoFrame(clip.id, clip.videoUrl, vid);
       ctx.restore();
       return;
     }
 
-    // Hold last good decoded frame during momentary seeks/buffering so preview NEVER flickers "Preparing video..."
+    // Hold last good decoded frame during momentary seeks/buffering so preview & export NEVER flicker placeholder slates
     const liveStatus = clipStatusMap?.[clip.id];
     const cachedFrame = lastGoodFrameCache.get(clip.id);
     if (
-      vid &&
-      !vid.error &&
-      !liveStatus &&
       cachedFrame &&
-      cachedFrame.videoUrl === clip.videoUrl
+      (isExporting || (vid && !vid.error && !liveStatus && cachedFrame.videoUrl === clip.videoUrl))
     ) {
       drawCoverSource(
         ctx,
@@ -135,10 +129,19 @@ function drawSingleClip(
         cachedFrame.height,
         width,
         height,
-        stabZoom,
-        shakeX,
-        shakeY
+        realZoom,
+        0,
+        0
       );
+      ctx.restore();
+      return;
+    }
+
+    // During export, NEVER stamp UI placeholder/status text ("Converting codec" / "Preparing video") onto rendered video frames
+    if (isExporting) {
+      ctx.filter = 'none';
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, width, height);
       ctx.restore();
       return;
     }
@@ -154,29 +157,33 @@ function drawSingleClip(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    ctx.fillStyle = liveStatus?.phase === 'error' ? '#FCA5A5' : 'rgba(255,255,255,0.92)';
+    ctx.fillStyle =
+      liveStatus?.phase === 'error' || hasDecodeError ? '#FCA5A5' : 'rgba(255,255,255,0.92)';
     ctx.font = `700 ${Math.round(16 * s4k)}px "Plus Jakarta Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const headline = liveStatus
       ? liveStatus.phase === 'error'
-        ? `Preview failed: ${clip.name}`
+        ? `Video unavailable: ${clip.name}`
         : `Optimizing video: ${clip.name}`
       : isExpiredLocalBlob
       ? `Relink local video: ${clip.name}`
       : hasDecodeError
-      ? `Converting codec: ${clip.name}`
+      ? `Video unavailable: ${clip.name}`
       : `Preparing video: ${clip.name}`;
     ctx.fillText(headline, width / 2, height / 2 - 12 * s4k);
 
-    ctx.fillStyle = liveStatus?.phase === 'error' ? 'rgba(252,165,165,0.88)' : 'rgba(148,163,184,0.92)';
+    ctx.fillStyle =
+      liveStatus?.phase === 'error' || hasDecodeError
+        ? 'rgba(252,165,165,0.88)'
+        : 'rgba(148,163,184,0.92)';
     ctx.font = `500 ${Math.round(11.5 * s4k)}px "Plus Jakarta Sans", sans-serif`;
     const subline = liveStatus
       ? liveStatus.message
       : isExpiredLocalBlob
       ? 'Browser reload cleared local file memory — click Relink Video on this clip in Media or Inspector.'
       : hasDecodeError
-      ? 'Auto-converting MOV/HEVC to H.264 MP4… (or click Fix Format on the clip)'
+      ? 'Clip file expired or codec unsupported — click Relink Video or Fix Format on this clip.'
       : 'Waiting for first decoded frame… (click Fix Format if clip is HEVC/MOV)';
     ctx.fillText(subline, width / 2, height / 2 + 14 * s4k);
     ctx.restore();
@@ -187,6 +194,13 @@ function drawSingleClip(
   if (clip.demoImageUrl) {
     const img = getDemoImage(clip.demoImageUrl, onAssetLoad);
     if (img) {
+      const vibAmp = (clip.stabilize ? 0.6 : 4.2) * s4k;
+      const shakeX =
+        Math.sin(localSourceSec * 29.3) * vibAmp +
+        Math.cos(localSourceSec * 17.1) * (vibAmp * 0.45);
+      const shakeY = Math.cos(localSourceSec * 33.7) * vibAmp;
+      const stabZoom = clip.stabilize ? 1.07 : 1.03;
+
       const span = Math.max(1, clip.trimEndSec - clip.trimStartSec);
       const prog = Math.max(0, Math.min(1, (localSourceSec - clip.trimStartSec) / span));
       // Subtle organic forward cycling push + corner lean
@@ -244,6 +258,7 @@ export interface RenderVideoParams {
   transparentMode?: boolean;
   onAssetLoad?: () => void;
   clipStatusMap?: Record<string, ClipTranscodeStatus>;
+  isExporting?: boolean;
 }
 
 function applyTransitionEasing(t: number, easing: VideoClip['transitionEasing']): number {
@@ -275,6 +290,7 @@ export function renderVideoTrack({
   transparentMode = false,
   onAssetLoad,
   clipStatusMap,
+  isExporting = false,
 }: RenderVideoParams) {
   if (transparentMode) {
     ctx.clearRect(0, 0, width, height);
@@ -341,7 +357,7 @@ export function renderVideoTrack({
     const cur = ordered[activeIdx];
     const localSrcSec =
       cur.clip.trimStartSec + (timelineSec - cur.timelineStartSec) * cur.clip.speedMultiplier;
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     return;
   }
 
@@ -371,10 +387,10 @@ export function renderVideoTrack({
   const s4k = Math.min(width, height) / 720;
 
   if (tr === 'crossfade') {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.save();
     ctx.globalAlpha = clampedEased;
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'whip-pan-left' || tr === 'whip-pan-right') {
     const dir = tr === 'whip-pan-left' ? -1 : 1;
@@ -386,7 +402,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2 + dir * eased * width, height / 2);
     ctx.scale(stretchX, 1);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
@@ -394,7 +410,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2 + dir * (eased - 1) * width, height / 2);
     ctx.scale(stretchX, 1);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     // High-DPI kinetic aero speed streaks at whip peak
@@ -423,7 +439,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2, height / 2);
     ctx.scale(outScale, outScale);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
@@ -432,7 +448,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2, height / 2);
     ctx.scale(inScale, inScale);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'speed-zoom-out') {
     const blurPx = Math.round(midPeak * 5.5 * intensity * s4k);
@@ -445,7 +461,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2, height / 2);
     ctx.scale(outScale, outScale);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
@@ -454,7 +470,7 @@ export function renderVideoTrack({
     ctx.translate(width / 2, height / 2);
     ctx.scale(Math.max(1, inScale), Math.max(1, inScale));
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'spin-whirl') {
     const maxAngle = 0.28 * intensity; // radians (~16 deg lean)
@@ -469,7 +485,7 @@ export function renderVideoTrack({
       ctx.rotate(p * maxAngle);
       ctx.scale(scaleBoost, scaleBoost);
       ctx.translate(-width / 2, -height / 2);
-      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
       ctx.restore();
     } else {
       const p = (rawT - 0.5) * 2;
@@ -479,25 +495,25 @@ export function renderVideoTrack({
       ctx.rotate(-(1 - p) * maxAngle);
       ctx.scale(scaleBoost, scaleBoost);
       ctx.translate(-width / 2, -height / 2);
-      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
       ctx.restore();
     }
   } else if (tr === 'directional-push-up') {
     ctx.save();
     ctx.translate(0, -eased * height);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
     ctx.translate(0, (1 - eased) * height);
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'film-burn') {
     // Organic warm amber/copper road-film light leak burn across the cut
     if (rawT < 0.5) {
-      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     } else {
-      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     }
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
@@ -513,10 +529,10 @@ export function renderVideoTrack({
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
   } else if (tr === 'sun-flare') {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.save();
     ctx.globalAlpha = clampedEased;
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     // Sweeping horizontal anamorphic lens flare streak
@@ -544,9 +560,9 @@ export function renderVideoTrack({
     ctx.save();
     ctx.filter = `brightness(${bright.toFixed(2)})`;
     if (rawT < 0.5) {
-      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     } else {
-      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     }
     ctx.restore();
     ctx.save();
@@ -557,27 +573,27 @@ export function renderVideoTrack({
     // Editorial exposure-lift dissolve
     ctx.save();
     ctx.filter = `contrast(${(1 + midPeak * 0.35 * intensity).toFixed(2)}) brightness(${(1 + midPeak * 0.3 * intensity).toFixed(2)})`;
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.globalAlpha = clampedEased;
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'dip-black' || tr === 'dip-white') {
     const dipColor = tr === 'dip-black' ? '#000000' : '#FFFFFF';
     if (rawT < 0.5) {
-      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
       ctx.fillStyle = dipColor;
       ctx.globalAlpha = Math.min(1, rawT * 2);
       ctx.fillRect(0, 0, width, height);
       ctx.globalAlpha = 1;
     } else {
-      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+      drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
       ctx.fillStyle = dipColor;
       ctx.globalAlpha = Math.min(1, (1 - rawT) * 2);
       ctx.fillRect(0, 0, width, height);
       ctx.globalAlpha = 1;
     }
   } else if (tr === 'diagonal-slash') {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     const slant = width * 0.24 * intensity;
     const edgeX = (width + slant) * (1 - clampedEased);
     ctx.save();
@@ -588,7 +604,7 @@ export function renderVideoTrack({
     ctx.lineTo(edgeX - slant, height);
     ctx.closePath();
     ctx.clip();
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     // Crisp 4K WorldTour TV dual-tone slash accent line
@@ -603,7 +619,7 @@ export function renderVideoTrack({
     ctx.stroke();
     ctx.restore();
   } else if (tr === 'split-doors') {
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     const halfOffset = (width / 2) * clampedEased;
 
     // Left door (outgoing)
@@ -612,7 +628,7 @@ export function renderVideoTrack({
     ctx.rect(0, 0, Math.max(0, width / 2 - halfOffset), height);
     ctx.clip();
     ctx.translate(-halfOffset, 0);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     // Right door (outgoing)
@@ -621,17 +637,17 @@ export function renderVideoTrack({
     ctx.rect(width / 2 + halfOffset, 0, Math.max(0, width / 2 - halfOffset), height);
     ctx.clip();
     ctx.translate(halfOffset, 0);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'iris-circle') {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     const maxR = Math.hypot(width / 2, height / 2) * 1.04;
     const radius = Math.max(1, maxR * clampedEased);
     ctx.save();
     ctx.beginPath();
     ctx.arc(width / 2, height / 2, radius, 0, Math.PI * 2);
     ctx.clip();
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
@@ -645,21 +661,21 @@ export function renderVideoTrack({
     const dir = tr === 'slide-left' ? -1 : 1;
     ctx.save();
     ctx.translate(dir * eased * width, 0);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
     ctx.translate(dir * (eased - 1) * width, 0);
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else if (tr === 'wipe-left') {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     const splitX = width * (1 - clampedEased);
     ctx.save();
     ctx.beginPath();
     ctx.rect(splitX, 0, width - splitX, height);
     ctx.clip();
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
     ctx.fillStyle = 'rgba(255,255,255,0.8)';
     ctx.fillRect(splitX - s4k, 0, Math.max(2, 2.4 * s4k), height);
@@ -669,15 +685,15 @@ export function renderVideoTrack({
     ctx.translate(width / 2, height / 2);
     ctx.scale(s, s);
     ctx.translate(-width / 2, -height / 2);
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
 
     ctx.save();
     ctx.globalAlpha = clampedEased;
-    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, next.clip, nextSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
     ctx.restore();
   } else {
-    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad);
+    drawSingleClip(ctx, cur.clip, localSrcSec, width, height, videoElements, onAssetLoad, clipStatusMap, isExporting);
   }
 }
 
