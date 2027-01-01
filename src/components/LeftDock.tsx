@@ -1179,10 +1179,14 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                       <button
                         type="button"
                         onClick={() => onToggleMusicTrackMute?.('primary')}
-                        title={project.audio.a2Muted ? 'Unmute Track A2' : 'Mute Track A2'}
+                        title={
+                          project.audio.primaryMusicMuted || project.audio.a2Muted
+                            ? 'Unmute Primary Music'
+                            : 'Mute Primary Music'
+                        }
                         className="rounded border border-white/10 bg-[#1D222B] p-1 text-slate-300 hover:border-white/25 hover:text-white"
                       >
-                        {project.audio.a2Muted ? (
+                        {project.audio.primaryMusicMuted || project.audio.a2Muted ? (
                           <VolumeX className="h-3 w-3 text-rose-400" />
                         ) : (
                           <Volume2 className="h-3 w-3 text-teal-300" />

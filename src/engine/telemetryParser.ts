@@ -75,6 +75,19 @@ export function buildRideTelemetry(
   const sorted = [...rawSamples].sort((a, b) => (a.timeSec ?? 0) - (b.timeSec ?? 0));
   const t0 = sorted[0].timeSec ?? 0;
 
+  // Look ahead for the first valid GPS coordinate so pre-GPS-lock records don't inject Stelvio coords
+  const firstValidGps = sorted.find(
+    (s) =>
+      typeof s.lat === 'number' &&
+      typeof s.lon === 'number' &&
+      Number.isFinite(s.lat) &&
+      Number.isFinite(s.lon) &&
+      (Math.abs(s.lat) > 0.001 || Math.abs(s.lon) > 0.001)
+  );
+  const firstValidEle = sorted.find(
+    (s) => typeof s.elevationM === 'number' && Number.isFinite(s.elevationM)
+  );
+
   let cumulativeDistKm = 0;
   let totalGainM = 0;
   let minLat = Infinity;
@@ -89,9 +102,9 @@ export function buildRideTelemetry(
   for (let i = 0; i < sorted.length; i++) {
     const cur = sorted[i];
     const timeSec = Math.max(0, (cur.timeSec ?? t0 + i) - t0);
-    const lat = cur.lat ?? (i > 0 ? samples[i - 1].lat : 46.5286);
-    const lon = cur.lon ?? (i > 0 ? samples[i - 1].lon : 10.453);
-    const ele = cur.elevationM ?? (i > 0 ? samples[i - 1].elevationM : 1200);
+    const lat = cur.lat ?? (i > 0 ? samples[i - 1].lat : firstValidGps?.lat ?? 46.5286);
+    const lon = cur.lon ?? (i > 0 ? samples[i - 1].lon : firstValidGps?.lon ?? 10.453);
+    const ele = cur.elevationM ?? (i > 0 ? samples[i - 1].elevationM : firstValidEle?.elevationM ?? 1200);
 
     let speedKph = cur.speedKph ?? -1;
     let gradePct = cur.gradePct ?? 0;
@@ -418,59 +431,574 @@ export function getCleanedSamples(ride: RideTelemetry): TelemetrySample[] {
   return out;
 }
 
+export interface VideoSyncMetadata {
+  creationEpochMs: number;
+  creationSource: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  gpsLat?: number;
+  gpsLon?: number;
+}
+
+function parseIso8601DateSafe(raw: string): number | null {
+  // Normalize "+0100" / "-0500" timezone suffix to "+01:00" / "-05:00" for universal Date.parse support
+  const normalized = raw.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  const ms = Date.parse(normalized);
+  // Sanity-check year between 2005 and 2045
+  if (!Number.isFinite(ms) || ms < 1_104_537_600_000 || ms > 2_366_841_600_000) {
+    return null;
+  }
+  return ms;
+}
+
+function extractTextMetadataFromMoov(buf: ArrayBuffer): {
+  isoEpochMs: number | null;
+  gpsLat?: number;
+  gpsLon?: number;
+} {
+  const bytes = new Uint8Array(buf);
+  // Decode bytes as Latin-1 so ASCII metadata keys & values stay intact without UTF-8 decode failures
+  const chunkLen = 65536;
+  let ascii = '';
+  for (let off = 0; off < bytes.length; off += chunkLen) {
+    const slice = bytes.subarray(off, Math.min(bytes.length, off + chunkLen));
+    ascii += String.fromCharCode.apply(null, slice as unknown as number[]);
+  }
+
+  let isoEpochMs: number | null = null;
+  // Look for Apple QuickTime ISO-8601 creation date (e.g. "2026-12-27T07:42:18+0100")
+  // Prioritize dates located near "creationdate" if multiple ISO timestamps appear
+  const creationKeyIdx = ascii.toLowerCase().indexOf('creationdate');
+  const isoRegex = /\b(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2}))\b/g;
+  const matches: Array<{ ms: number; idx: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = isoRegex.exec(ascii)) !== null) {
+    const ms = parseIso8601DateSafe(m[1]);
+    if (ms !== null) {
+      matches.push({ ms, idx: m.index });
+    }
+  }
+  if (matches.length > 0) {
+    if (creationKeyIdx >= 0) {
+      // Pick the ISO timestamp closest after 'creationdate' (typically within 1024 bytes in QuickTime meta ilst)
+      let best = matches[0];
+      let bestDist = Infinity;
+      for (const item of matches) {
+        const dist = Math.abs(item.idx - creationKeyIdx);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = item;
+        }
+      }
+      isoEpochMs = best.ms;
+    } else {
+      isoEpochMs = matches[0].ms;
+    }
+  }
+
+  // Extract ISO-6709 GPS coordinates (iPhone/Android MOV/MP4: "+06.5774+003.3212+041.000/" or "+06.5774+003.3212/")
+  let gpsLat: number | undefined;
+  let gpsLon: number | undefined;
+  const iso6709Regex = /([+-]\d{2}\.\d{3,8})([+-]\d{3}\.\d{3,8})(?:[+-]\d+(?:\.\d+)?)?\//g;
+  while ((m = iso6709Regex.exec(ascii)) !== null) {
+    const lat = parseFloat(m[1]);
+    const lon = parseFloat(m[2]);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      Math.abs(lat) <= 90 &&
+      Math.abs(lon) <= 180 &&
+      (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001)
+    ) {
+      gpsLat = lat;
+      gpsLon = lon;
+      break;
+    }
+  }
+
+  return { isoEpochMs, gpsLat, gpsLon };
+}
+
+function scanMvhdCreationMs(buf: ArrayBuffer): number | null {
+  const bytes = new Uint8Array(buf);
+  const view = new DataView(buf);
+  for (let i = 0; i < bytes.length - 20; i++) {
+    if (
+      bytes[i] === 0x6d && // 'm'
+      bytes[i + 1] === 0x76 && // 'v'
+      bytes[i + 2] === 0x68 && // 'h'
+      bytes[i + 3] === 0x64 // 'd'
+    ) {
+      const version = bytes[i + 4];
+      if (version === 0 && i + 12 <= bytes.length) {
+        const creationSec = view.getUint32(i + 8, false);
+        if (creationSec > MAC_EPOCH_OFFSET_SEC + 946_684_800) {
+          return (creationSec - MAC_EPOCH_OFFSET_SEC) * 1000;
+        }
+      } else if (version === 1 && i + 16 <= bytes.length) {
+        const hi = view.getUint32(i + 8, false);
+        const lo = view.getUint32(i + 12, false);
+        const creationSec = hi * 4294967296 + lo;
+        if (creationSec > MAC_EPOCH_OFFSET_SEC + 946_684_800) {
+          return (creationSec - MAC_EPOCH_OFFSET_SEC) * 1000;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Read MP4 / MOV creation timestamp from the container 'mvhd' atom for 1-click Clock Auto-Sync
+ * Walk top-level MP4/MOV atoms to locate and read the exact 'moov' atom anywhere in multi-GB files.
+ */
+async function readExactMoovAtom(file: File): Promise<ArrayBuffer | null> {
+  const MAX_MOOV_BYTES = 16 * 1024 * 1024;
+  let offset = 0;
+  let steps = 0;
+  while (offset + 8 <= file.size && steps < 64) {
+    steps++;
+    const hdrBuf = await file.slice(offset, Math.min(file.size, offset + 16)).arrayBuffer();
+    if (hdrBuf.byteLength < 8) break;
+    const view = new DataView(hdrBuf);
+    let boxSize = view.getUint32(0, false);
+    const type = String.fromCharCode(
+      view.getUint8(4),
+      view.getUint8(5),
+      view.getUint8(6),
+      view.getUint8(7)
+    );
+    if (boxSize === 1 && hdrBuf.byteLength >= 16) {
+      const hi = view.getUint32(8, false);
+      const lo = view.getUint32(12, false);
+      boxSize = hi * 4294967296 + lo;
+    } else if (boxSize === 0) {
+      boxSize = file.size - offset;
+    }
+    if (boxSize < 8) break;
+    if (type === 'moov') {
+      const readLen = Math.min(boxSize, MAX_MOOV_BYTES, file.size - offset);
+      return await file.slice(offset, offset + readLen).arrayBuffer();
+    }
+    offset += boxSize;
+  }
+  return null;
+}
+
+/**
+ * Read MP4 / MOV creation timestamp (QuickTime ISO-8601 + mvhd) AND embedded GPS coordinates
+ * for rock-solid automatic FIT & Map synchronization across iPhone, GoPro, Insta360, and DJI clips.
+ */
+export async function readVideoSyncMetadata(
+  file: File,
+  durationSec = 0
+): Promise<VideoSyncMetadata> {
+  const buffersToInspect: ArrayBuffer[] = [];
+  try {
+    const exactMoov = await readExactMoovAtom(file);
+    if (exactMoov) {
+      buffersToInspect.push(exactMoov);
+    } else {
+      // Fallback: inspect first 4MB and last 4MB
+      const sliceSize = Math.min(file.size, 4 * 1024 * 1024);
+      buffersToInspect.push(await file.slice(0, sliceSize).arrayBuffer());
+      if (file.size > sliceSize) {
+        buffersToInspect.push(
+          await file.slice(Math.max(0, file.size - sliceSize)).arrayBuffer()
+        );
+      }
+    }
+
+    let isoEpochMs: number | null = null;
+    let mvhdMs: number | null = null;
+    let gpsLat: number | undefined;
+    let gpsLon: number | undefined;
+
+    for (const buf of buffersToInspect) {
+      const textMeta = extractTextMetadataFromMoov(buf);
+      if (isoEpochMs === null && textMeta.isoEpochMs !== null) {
+        isoEpochMs = textMeta.isoEpochMs;
+      }
+      if (gpsLat === undefined && textMeta.gpsLat !== undefined && textMeta.gpsLon !== undefined) {
+        gpsLat = textMeta.gpsLat;
+        gpsLon = textMeta.gpsLon;
+      }
+      if (mvhdMs === null) {
+        mvhdMs = scanMvhdCreationMs(buf);
+      }
+    }
+
+    if (isoEpochMs !== null) {
+      return {
+        creationEpochMs: isoEpochMs,
+        creationSource: 'quicktime-iso',
+        gpsLat,
+        gpsLon,
+      };
+    }
+    if (mvhdMs !== null) {
+      return {
+        creationEpochMs: mvhdMs,
+        creationSource: 'mvhd',
+        gpsLat,
+        gpsLon,
+      };
+    }
+    return {
+      creationEpochMs: Math.max(0, file.lastModified - Math.round(durationSec * 1000)),
+      creationSource: 'file-mtime',
+      gpsLat,
+      gpsLon,
+    };
+  } catch {
+    return {
+      creationEpochMs: Math.max(0, file.lastModified - Math.round(durationSec * 1000)),
+      creationSource: 'file-mtime',
+    };
+  }
+}
+
+/**
+ * Backwards-compatible wrapper returning only creationEpochMs
  */
 export async function readVideoCreationEpochMs(
   file: File,
   durationSec = 0
 ): Promise<number> {
-  try {
-    // Check first 256KB and last 256KB (moov atom sits either at start or tail of MP4/MOV)
-    const sliceSize = Math.min(file.size, 262_144);
-    const headBuf = await file.slice(0, sliceSize).arrayBuffer();
-    const tailBuf =
-      file.size > sliceSize
-        ? await file.slice(Math.max(0, file.size - sliceSize)).arrayBuffer()
-        : null;
+  const meta = await readVideoSyncMetadata(file, durationSec);
+  return meta.creationEpochMs;
+}
 
-    const scanMvhd = (buf: ArrayBuffer): number | null => {
-      const bytes = new Uint8Array(buf);
-      const view = new DataView(buf);
-      for (let i = 0; i < bytes.length - 20; i++) {
-        if (
-          bytes[i] === 0x6d && // 'm'
-          bytes[i + 1] === 0x76 && // 'v'
-          bytes[i + 2] === 0x68 && // 'h'
-          bytes[i + 3] === 0x64 // 'd'
-        ) {
-          const version = bytes[i + 4];
-          if (version === 0 && i + 12 <= bytes.length) {
-            const creationSec = view.getUint32(i + 8, false);
-            if (creationSec > MAC_EPOCH_OFFSET_SEC + 946_684_800) {
-              return (creationSec - MAC_EPOCH_OFFSET_SEC) * 1000;
-            }
-          } else if (version === 1 && i + 16 <= bytes.length) {
-            const hi = view.getUint32(i + 8, false);
-            const lo = view.getUint32(i + 12, false);
-            const creationSec = hi * 4294967296 + lo;
-            if (creationSec > MAC_EPOCH_OFFSET_SEC + 946_684_800) {
-              return (creationSec - MAC_EPOCH_OFFSET_SEC) * 1000;
-            }
+/**
+ * Find all distinct passes/local-minima along a ride's GPS route within maxDistKm of a target coordinate.
+ * Handles out-and-back and loop rides where the rider passes the same road multiple times.
+ */
+export function findGpsPassesOnRide(
+  gpsLat: number,
+  gpsLon: number,
+  ride: RideTelemetry,
+  maxDistKm = 1.5
+): Array<{ rideTimeSec: number; distKm: number; sampleIndex: number }> {
+  const passes: Array<{ rideTimeSec: number; distKm: number; sampleIndex: number }> = [];
+  let inPass = false;
+  let bestDist = Infinity;
+  let bestTime = 0;
+  let bestIdx = 0;
+  let lastNearTime = -999;
+
+  for (let i = 0; i < ride.samples.length; i++) {
+    const s = ride.samples[i];
+    if (Math.abs(s.lat) < 0.001 && Math.abs(s.lon) < 0.001) continue;
+    const d = haversineKm(gpsLat, gpsLon, s.lat, s.lon);
+    if (d <= maxDistKm) {
+      if (!inPass || s.timeSec - lastNearTime > 45) {
+        if (inPass) {
+          passes.push({ rideTimeSec: bestTime, distKm: bestDist, sampleIndex: bestIdx });
+        }
+        inPass = true;
+        bestDist = d;
+        bestTime = s.timeSec;
+        bestIdx = i;
+      } else if (d < bestDist) {
+        bestDist = d;
+        bestTime = s.timeSec;
+        bestIdx = i;
+      }
+      lastNearTime = s.timeSec;
+    } else if (inPass && s.timeSec - lastNearTime > 45) {
+      passes.push({ rideTimeSec: bestTime, distKm: bestDist, sampleIndex: bestIdx });
+      inPass = false;
+    }
+  }
+  if (inPass) {
+    passes.push({ rideTimeSec: bestTime, distKm: bestDist, sampleIndex: bestIdx });
+  }
+  return passes.sort((a, b) => a.distKm - b.distKm);
+}
+
+/**
+ * Evaluate clock match between a video creation timestamp and a ride start UTC timestamp,
+ * including automatic integer-hour timezone correction for cameras/phones that write local time into mvhd.
+ */
+function evaluateClockMatchSec(
+  creationEpochMs: number | undefined,
+  creationSource: VideoClip['creationSource'] | undefined,
+  rideStartEpochMs: number | undefined,
+  rideDurSec: number,
+  preferredTzShiftSec?: number
+): { rideSec: number; tzShiftSec: number; exactUtc: boolean } | null {
+  if (!creationEpochMs || !rideStartEpochMs) return null;
+  const rawDeltaSec = (creationEpochMs - rideStartEpochMs) / 1000;
+  const padSec = 180;
+
+  // 1. If we already discovered a shared camera timezone offset (e.g. Lagos WAT UTC+1)
+  // for mvhd-only clips, test that shift first so a 3-hour ride doesn't misread +1h local mvhd as valid UTC
+  if (
+    creationSource === 'mvhd' &&
+    typeof preferredTzShiftSec === 'number' &&
+    preferredTzShiftSec !== 0
+  ) {
+    const shifted = rawDeltaSec + preferredTzShiftSec;
+    if (shifted >= -padSec && shifted <= rideDurSec + padSec) {
+      return {
+        rideSec: Math.max(0, Math.min(Math.max(0, rideDurSec - 1), shifted)),
+        tzShiftSec: preferredTzShiftSec,
+        exactUtc: false,
+      };
+    }
+  }
+
+  // 2. Exact UTC match (always preferred for quicktime-iso or when no shared TZ shift applies)
+  if (rawDeltaSec >= -padSec && rawDeltaSec <= rideDurSec + padSec) {
+    return {
+      rideSec: Math.max(0, Math.min(Math.max(0, rideDurSec - 1), rawDeltaSec)),
+      tzShiftSec: 0,
+      exactUtc: true,
+    };
+  }
+
+  // 3. If mvhd (or unknown source from older saved projects), test integer-hour timezone offsets
+  // (Many phones/action cams write local wall-clock time instead of UTC into mvhd — e.g. Lagos WAT UTC+1 = +3600s)
+  if (creationSource !== 'file-mtime') {
+    const candidates: number[] = [];
+    if (typeof preferredTzShiftSec === 'number' && preferredTzShiftSec !== 0) {
+      candidates.push(preferredTzShiftSec);
+    }
+    for (let h = 1; h <= 14; h++) {
+      candidates.push(-h * 3600, h * 3600);
+    }
+    const seen = new Set<number>();
+    for (const shift of candidates) {
+      if (seen.has(shift)) continue;
+      seen.add(shift);
+      const adjusted = rawDeltaSec + shift;
+      if (adjusted >= -padSec && adjusted <= rideDurSec + padSec) {
+        return {
+          rideSec: Math.max(0, Math.min(Math.max(0, rideDurSec - 1), adjusted)),
+          tzShiftSec: shift,
+          exactUtc: false,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface ClipRideMatchResult {
+  matched: boolean;
+  rideStartSec: number;
+  syncSource: 'gps' | 'clock' | 'spread';
+  tzShiftSec?: number;
+  gpsErrorM?: number;
+  detail: string;
+}
+
+/**
+ * Match a single video clip onto its exact position inside a FIT/GPX/TCX ride
+ * using embedded GPS coordinates (with clock tie-breaking for out-and-back routes) and UTC/timezone-corrected clocks.
+ */
+export function matchClipToRide(
+  clip: {
+    creationEpochMs?: number;
+    creationSource?: VideoClip['creationSource'];
+    gpsLat?: number;
+    gpsLon?: number;
+    trimStartSec?: number;
+  },
+  ride: RideTelemetry,
+  preferredTzShiftSec?: number
+): ClipRideMatchResult {
+  const rideDur = Math.max(1, ride.summary.durationSec);
+  const trimStart = Math.max(0, clip.trimStartSec ?? 0);
+  const clockMatch = evaluateClockMatchSec(
+    clip.creationEpochMs,
+    clip.creationSource,
+    ride.startEpochMs,
+    rideDur,
+    preferredTzShiftSec
+  );
+
+  // Check embedded GPS match (iPhone MOV ISO6709, etc.)
+  if (
+    typeof clip.gpsLat === 'number' &&
+    typeof clip.gpsLon === 'number' &&
+    Number.isFinite(clip.gpsLat) &&
+    Number.isFinite(clip.gpsLon) &&
+    (Math.abs(clip.gpsLat) > 0.001 || Math.abs(clip.gpsLon) > 0.001)
+  ) {
+    const passes = findGpsPassesOnRide(clip.gpsLat, clip.gpsLon, ride, 1.5);
+    if (passes.length > 0) {
+      let chosen = passes[0];
+      // Disambiguate multiple passes (e.g. out-and-back ride) using clock match if available
+      if (passes.length > 1 && clockMatch) {
+        let bestDiff = Infinity;
+        for (const p of passes) {
+          const diff = Math.abs(p.rideTimeSec - clockMatch.rideSec);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            chosen = p;
           }
         }
       }
-      return null;
-    };
 
-    const mvhdMs = scanMvhd(headBuf) ?? (tailBuf ? scanMvhd(tailBuf) : null);
-    if (mvhdMs) return mvhdMs;
-  } catch {
-    // Fall back to file.lastModified
+      // Compute implied integer-hour tz shift if mvhd clock exists
+      let impliedTzShift = clockMatch?.tzShiftSec;
+      if (clip.creationEpochMs && ride.startEpochMs) {
+        const rawDelta = (clip.creationEpochMs - ride.startEpochMs) / 1000;
+        const diffHours = Math.round((chosen.rideTimeSec - rawDelta) / 3600);
+        if (
+          Math.abs(diffHours) <= 14 &&
+          Math.abs(rawDelta + diffHours * 3600 - chosen.rideTimeSec) < 240
+        ) {
+          impliedTzShift = diffHours * 3600;
+        }
+      }
+
+      // If exact QuickTime ISO clock agrees with GPS pass within 90s, prefer exact clock second (zero GPS start jitter)
+      if (
+        clockMatch &&
+        clip.creationSource === 'quicktime-iso' &&
+        Math.abs(clockMatch.rideSec - chosen.rideTimeSec) <= 90
+      ) {
+        const finalSec = Math.max(0, Math.min(Math.max(0, rideDur - 1), clockMatch.rideSec + trimStart));
+        return {
+          matched: true,
+          rideStartSec: Number(finalSec.toFixed(1)),
+          syncSource: 'gps',
+          tzShiftSec: 0,
+          gpsErrorM: Math.round(chosen.distKm * 1000),
+          detail: `GPS + UTC clock verified (±${Math.round(chosen.distKm * 1000)}m)`,
+        };
+      }
+
+      const finalSec = Math.max(0, Math.min(Math.max(0, rideDur - 1), chosen.rideTimeSec + trimStart));
+      return {
+        matched: true,
+        rideStartSec: Number(finalSec.toFixed(1)),
+        syncSource: 'gps',
+        tzShiftSec: impliedTzShift,
+        gpsErrorM: Math.round(chosen.distKm * 1000),
+        detail: `GPS route locked (±${Math.round(chosen.distKm * 1000)}m)`,
+      };
+    }
   }
 
-  // Fallback: file lastModified minus clip duration approximates recording start
-  return Math.max(0, file.lastModified - Math.round(durationSec * 1000));
+  if (clockMatch) {
+    const finalSec = Math.max(0, Math.min(Math.max(0, rideDur - 1), clockMatch.rideSec + trimStart));
+    const tzLabel =
+      clockMatch.tzShiftSec !== 0
+        ? ` (auto TZ ${clockMatch.tzShiftSec > 0 ? '+' : ''}${Math.round(clockMatch.tzShiftSec / 3600)}h)`
+        : '';
+    return {
+      matched: true,
+      rideStartSec: Number(finalSec.toFixed(1)),
+      syncSource: 'clock',
+      tzShiftSec: clockMatch.tzShiftSec,
+      detail: `Clock synced${tzLabel}`,
+    };
+  }
+
+  return {
+    matched: false,
+    rideStartSec: 0,
+    syncSource: 'spread',
+    detail: 'No matching GPS or ride timestamp found',
+  };
+}
+
+/**
+ * Sync ALL timeline video clips individually to their exact FIT/GPX ride positions,
+ * discovering any shared camera timezone shift and resetting global syncOffsetMs to 0
+ * so per-clip rideStartSec and global syncOffsetMs never double-add!
+ */
+export function syncAllClipsToRide(
+  clips: VideoClip[],
+  ride: RideTelemetry,
+  options?: { preserveManual?: boolean }
+): {
+  clips: VideoClip[];
+  syncOffsetMs: number;
+  gpsCount: number;
+  clockCount: number;
+  manualCount: number;
+  fallbackCount: number;
+  summary: string;
+} {
+  const preserveManual = options?.preserveManual ?? false;
+  const rideDur = Math.max(1, ride.summary.durationSec);
+
+  // Pass 1: discover any non-zero shared camera timezone shift from GPS-matched or out-of-window mvhd clips
+  let sharedTzShiftSec: number | undefined;
+  for (const clip of clips) {
+    const probe = matchClipToRide(clip, ride);
+    if (probe.matched && typeof probe.tzShiftSec === 'number' && probe.tzShiftSec !== 0) {
+      sharedTzShiftSec = probe.tzShiftSec;
+      if (probe.syncSource === 'gps') break;
+    }
+  }
+
+  let gpsCount = 0;
+  let clockCount = 0;
+  let manualCount = 0;
+  let fallbackCount = 0;
+
+  const updated = clips.map((clip, idx) => {
+    if (preserveManual && clip.syncSource === 'manual' && typeof clip.rideStartSec === 'number') {
+      manualCount++;
+      return clip;
+    }
+    const res = matchClipToRide(clip, ride, sharedTzShiftSec);
+    if (res.matched) {
+      if (res.syncSource === 'gps') gpsCount++;
+      else clockCount++;
+      return {
+        ...clip,
+        rideStartSec: res.rideStartSec,
+        syncSource: res.syncSource,
+      };
+    }
+    fallbackCount++;
+    // Keep existing manual position if present; otherwise place cleanly along the ride
+    const existingValid =
+      typeof clip.rideStartSec === 'number' &&
+      Number.isFinite(clip.rideStartSec) &&
+      clip.rideStartSec >= 0 &&
+      clip.rideStartSec <= rideDur;
+    const fallbackSec = existingValid
+      ? clip.rideStartSec!
+      : clips.length <= 1
+      ? 0
+      : Number(
+          (
+            (idx / Math.max(1, clips.length - 1)) *
+            Math.max(0, rideDur - Math.min(clip.sourceDurationSec, rideDur * 0.25))
+          ).toFixed(1)
+        );
+    return {
+      ...clip,
+      rideStartSec: fallbackSec,
+      syncSource: 'spread' as const,
+    };
+  });
+
+  const parts: string[] = [];
+  if (gpsCount > 0) parts.push(`${gpsCount} GPS-locked`);
+  if (clockCount > 0) parts.push(`${clockCount} clock-synced`);
+  if (manualCount > 0) parts.push(`${manualCount} manual kept`);
+  if (fallbackCount > 0) parts.push(`${fallbackCount} estimated (adjust in Clip Inspector)`);
+
+  const summary =
+    parts.length > 0
+      ? `Synced ${clips.length} clip${clips.length === 1 ? '' : 's'} to .FIT: ${parts.join(', ')}.`
+      : 'Aligned timeline sync to 0.00s.';
+
+  return {
+    clips: updated,
+    syncOffsetMs: 0,
+    gpsCount,
+    clockCount,
+    manualCount,
+    fallbackCount,
+    summary,
+  };
 }
 
 export function computeClockAutoSyncOffsetMs(
@@ -478,21 +1006,24 @@ export function computeClockAutoSyncOffsetMs(
   rideStartEpochMs: number,
   rideDurationSec: number
 ): { offsetMs: number; matched: boolean; reason: string } {
-  const deltaMs = videoEpochMs - rideStartEpochMs;
-  const maxWindowMs = (rideDurationSec + 1800) * 1000;
-  if (Math.abs(deltaMs) <= maxWindowMs) {
+  const clockMatch = evaluateClockMatchSec(videoEpochMs, 'mvhd', rideStartEpochMs, rideDurationSec);
+  if (clockMatch) {
+    const offsetMs = Math.round(clockMatch.rideSec * 1000);
+    const tzNote =
+      clockMatch.tzShiftSec !== 0
+        ? ` (corrected ${clockMatch.tzShiftSec > 0 ? '+' : ''}${Math.round(clockMatch.tzShiftSec / 3600)}h camera timezone)`
+        : '';
     return {
-      offsetMs: Math.round(deltaMs),
+      offsetMs,
       matched: true,
-      reason: `Matched video clock to ride UTC start (${(deltaMs / 1000).toFixed(2)}s offset).`,
+      reason: `Matched video clock to ride UTC start (${clockMatch.rideSec.toFixed(1)}s${tzNote}).`,
     };
   }
-  // If clocks are from different days (e.g., demo ride vs user clip), snap cleanly to 0s
   return {
     offsetMs: 0,
     matched: false,
     reason:
-      'Video and ride clocks are on different dates — aligned start to 0.00s. Use ±1f nudge or 2-Point Drift Sync to fine-tune.',
+      'Video and ride clocks are on different dates — aligned start to 0.00s. Select any clip to adjust its FIT Ride Position directly.',
   };
 }
 
@@ -887,7 +1418,12 @@ export function parseFit(buffer: ArrayBuffer, fileName: string): RideTelemetry {
       const timeOffset = recordHeader & 0x1f;
       const def = defs.get(localNum);
       if (!def) break;
-      lastTimestamp = (lastTimestamp & ~0x1f) + timeOffset;
+      // Handle 5-bit compressed timestamp rollover (+32s when offset wraps past lastTimestamp & 0x1f)
+      if (timeOffset >= (lastTimestamp & 0x1f)) {
+        lastTimestamp = (lastTimestamp & ~0x1f) + timeOffset;
+      } else {
+        lastTimestamp = (lastTimestamp & ~0x1f) + timeOffset + 0x20;
+      }
       const rec = decodeFitData(view, pos, def, lastTimestamp, currentLap, gearState);
       pos = rec.nextPos;
       if (rec.sample) samples.push(rec.sample);
@@ -945,7 +1481,13 @@ export function parseFit(buffer: ArrayBuffer, fileName: string): RideTelemetry {
 
   let startEpochMs: number | undefined;
   if (samples.length > 0) {
-    const t0 = samples[0].timeSec ?? 0;
+    let minValidTs = Infinity;
+    for (const s of samples) {
+      if (typeof s.timeSec === 'number' && s.timeSec > 100_000_000 && s.timeSec < minValidTs) {
+        minValidTs = s.timeSec;
+      }
+    }
+    const t0 = Number.isFinite(minValidTs) ? minValidTs : samples[0].timeSec ?? 0;
     if (t0 > 100_000_000) {
       startEpochMs = FIT_EPOCH_MS + t0 * 1000;
     }

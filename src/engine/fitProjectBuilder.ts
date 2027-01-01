@@ -1,5 +1,5 @@
 import { createDefaultWidgetOffsets } from './demoRide';
-import { computeTimelinePlacements } from './telemetryParser';
+import { computeTimelinePlacements, matchClipToRide } from './telemetryParser';
 import type {
   AspectRatio,
   GroupRiderEntry,
@@ -51,13 +51,16 @@ export interface WizardClipDraft {
   videoUrl: string;
   durationSec: number;
   creationEpochMs?: number;
+  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  gpsLat?: number;
+  gpsLon?: number;
   needsTranscode: boolean;
   included: boolean;
   trimStartSec: number;
   trimEndSec: number;
   speedMultiplier: number;
   rideStartSec: number;
-  syncSource: 'clock' | 'spread' | 'peak' | 'manual';
+  syncSource: 'gps' | 'clock' | 'spread' | 'peak' | 'manual';
   transitionOut: TransitionType;
 }
 
@@ -604,6 +607,18 @@ export function applyQuickMixPreset(
       ].sort((a, b) => a - b)
     : [];
 
+  // Discover any shared camera timezone shift (e.g. WAT UTC+1 in mvhd) across clips before matching
+  let sharedTzShiftSec: number | undefined;
+  if (ride) {
+    for (const c of ordered) {
+      const probe = matchClipToRide(c, ride);
+      if (probe.matched && typeof probe.tzShiftSec === 'number') {
+        sharedTzShiftSec = probe.tzShiftSec;
+        if (probe.syncSource === 'gps') break;
+      }
+    }
+  }
+
   let activeIdx = 0;
   return ordered.map((clip, rawIdx) => {
     const trans =
@@ -639,19 +654,29 @@ export function applyQuickMixPreset(
       speed = 2;
     }
 
-    // Determine exact FIT start timestamp for this clip
+    // Determine exact FIT start timestamp using GPS route matching + UTC/timezone-corrected clock
     let rideStartSec = 0;
     let syncSource: WizardClipDraft['syncSource'] = 'spread';
 
-    if (ride && ride.startEpochMs && clip.creationEpochMs) {
-      const deltaSec = (clip.creationEpochMs - ride.startEpochMs) / 1000;
-      if (deltaSec >= -120 && deltaSec <= rideDur + 120) {
-        rideStartSec = Math.max(0, Math.min(Math.max(0, rideDur - 2), deltaSec + trimStart));
-        syncSource = 'clock';
+    if (ride) {
+      const matched = matchClipToRide(
+        {
+          creationEpochMs: clip.creationEpochMs,
+          creationSource: clip.creationSource,
+          gpsLat: clip.gpsLat,
+          gpsLon: clip.gpsLon,
+          trimStartSec: trimStart,
+        },
+        ride,
+        sharedTzShiftSec
+      );
+      if (matched.matched) {
+        rideStartSec = matched.rideStartSec;
+        syncSource = matched.syncSource;
       }
     }
 
-    if (syncSource !== 'clock') {
+    if (syncSource !== 'gps' && syncSource !== 'clock') {
       if (preset === 'highlights' && peakTimes.length > 0) {
         const targetPeak = peakTimes[idx % peakTimes.length];
         rideStartSec = Math.max(0, Math.min(Math.max(0, rideDur - 2), targetPeak - 2));
@@ -798,10 +823,14 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
     sourceType: 'file',
     videoUrl: c.videoUrl,
     creationEpochMs: c.creationEpochMs,
+    creationSource: c.creationSource,
+    gpsLat: c.gpsLat,
+    gpsLon: c.gpsLon,
     sourceDurationSec: c.durationSec,
     trimStartSec: c.trimStartSec,
     trimEndSec: Math.max(c.trimStartSec + 0.5, c.trimEndSec),
     rideStartSec: c.rideStartSec,
+    syncSource: c.syncSource,
     speedMultiplier: c.speedMultiplier,
     colorLook: 'original',
     stabilize: false,

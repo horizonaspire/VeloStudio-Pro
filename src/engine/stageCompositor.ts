@@ -4,6 +4,38 @@ import type { VideoClip } from '../types/studio';
 
 const demoImageCache = new Map<string, HTMLImageElement>();
 
+// Per-clip last-good decoded frame cache so momentary seeks/buffer dips never flash black "Preparing video..."
+const lastGoodFrameCache = new Map<
+  string,
+  { canvas: HTMLCanvasElement; videoUrl: string; width: number; height: number }
+>();
+
+function captureVideoFrame(clipId: string, videoUrl: string, vid: HTMLVideoElement) {
+  if (vid.videoWidth <= 0 || vid.videoHeight <= 0) return;
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
+  const cw = Math.max(16, Math.round(vid.videoWidth * scale));
+  const ch = Math.max(16, Math.round(vid.videoHeight * scale));
+  let entry = lastGoodFrameCache.get(clipId);
+  if (!entry || entry.width !== cw || entry.height !== ch) {
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    entry = { canvas, videoUrl, width: cw, height: ch };
+    lastGoodFrameCache.set(clipId, entry);
+  } else {
+    entry.videoUrl = videoUrl;
+  }
+  const cctx = entry.canvas.getContext('2d');
+  if (cctx) {
+    try {
+      cctx.drawImage(vid, 0, 0, cw, ch);
+    } catch {
+      // ignore transient GPU frame draw error
+    }
+  }
+}
+
 export function getDemoImage(url: string, onLoad?: () => void): HTMLImageElement | null {
   let img = demoImageCache.get(url);
   if (!img) {
@@ -20,7 +52,7 @@ export function getDemoImage(url: string, onLoad?: () => void): HTMLImageElement
 
 function drawCoverSource(
   ctx: CanvasRenderingContext2D,
-  source: HTMLImageElement | HTMLVideoElement,
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
   srcW: number,
   srcH: number,
   canvasW: number,
@@ -81,12 +113,37 @@ function drawSingleClip(
         shakeX,
         shakeY
       );
+      captureVideoFrame(clip.id, clip.videoUrl, vid);
+      ctx.restore();
+      return;
+    }
+
+    // Hold last good decoded frame during momentary seeks/buffering so preview NEVER flickers "Preparing video..."
+    const liveStatus = clipStatusMap?.[clip.id];
+    const cachedFrame = lastGoodFrameCache.get(clip.id);
+    if (
+      vid &&
+      !vid.error &&
+      !liveStatus &&
+      cachedFrame &&
+      cachedFrame.videoUrl === clip.videoUrl
+    ) {
+      drawCoverSource(
+        ctx,
+        cachedFrame.canvas,
+        cachedFrame.width,
+        cachedFrame.height,
+        width,
+        height,
+        stabZoom,
+        shakeX,
+        shakeY
+      );
       ctx.restore();
       return;
     }
 
     // Distinguish active chunked upload / H.264 conversion / real error / expired reload blob
-    const liveStatus = clipStatusMap?.[clip.id];
     const isExpiredLocalBlob = !vid && clip.videoUrl.startsWith('blob:');
     const hasDecodeError = Boolean(vid?.error);
 

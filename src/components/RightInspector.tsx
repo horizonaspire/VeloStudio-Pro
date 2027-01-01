@@ -12,6 +12,7 @@ import {
   MapPin,
   Plus,
   RotateCcw,
+  Scissors,
   Sliders,
   Sparkles,
   Trash2,
@@ -31,6 +32,10 @@ import {
   HUD_STYLES,
   TRANSITION_OPTIONS,
 } from '../data/hudCatalog';
+import {
+  computeTimelinePlacements,
+  sampleTelemetryAtTime,
+} from '../engine/telemetryParser';
 import type {
   AudioConfig,
   ColorLook,
@@ -95,6 +100,10 @@ interface RightInspectorProps {
   onDeleteOverlayVideo: (overlayId: string) => void;
   onUpdateExtraAudio: (audioId: string, patch: Partial<ExtraAudioClip>) => void;
   onDeleteExtraAudio: (audioId: string) => void;
+  onSplitExtraAudio?: (audioId: string) => void;
+  onDuplicateExtraAudio?: (audioId: string) => void;
+  onSplitMusic?: () => void;
+  onDeleteMusic?: () => void;
   onUpdateHud: (patch: Partial<HudConfig>) => void;
   onResetWidgets: () => void;
   onUpdateMvrCard: (patch: Partial<MostValuableRiderConfig>) => void;
@@ -178,6 +187,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onDeleteOverlayVideo,
   onUpdateExtraAudio,
   onDeleteExtraAudio,
+  onSplitExtraAudio,
+  onDuplicateExtraAudio,
+  onSplitMusic,
+  onDeleteMusic,
   onUpdateHud,
   onResetWidgets,
   onUpdateMvrCard,
@@ -668,6 +681,156 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Per-Clip FIT Telemetry & Map Position Sync */}
+            {(() => {
+              const clipPlacement = computeTimelinePlacements(project.clips).placements.find(
+                (p) => p.clip.id === selectedClip.id
+              );
+              const maxRideSec = Math.max(1, Math.floor(ride.summary.durationSec));
+              const currentClipRideSec = Math.max(
+                0,
+                Math.min(
+                  maxRideSec,
+                  typeof selectedClip.rideStartSec === 'number'
+                    ? selectedClip.rideStartSec
+                    : clipPlacement?.rideStartSec ?? 0
+                )
+              );
+              const startSample =
+                ride.samples.length > 0
+                  ? sampleTelemetryAtTime(ride, currentClipRideSec).sample
+                  : null;
+              const isImperial = project.hud.units === 'imperial';
+              const distVal = startSample
+                ? isImperial
+                  ? `${(startSample.distanceKm * 0.621371).toFixed(1)} mi`
+                  : `${startSample.distanceKm.toFixed(1)} km`
+                : '0.0 km';
+              const speedVal = startSample
+                ? isImperial
+                  ? `${(startSample.speedKph * 0.621371).toFixed(1)} mph`
+                  : `${startSample.speedKph.toFixed(1)} km/h`
+                : '0 km/h';
+              const hrs = Math.floor(currentClipRideSec / 3600);
+              const mins = Math.floor((currentClipRideSec % 3600) / 60);
+              const secs = Math.floor(currentClipRideSec % 60);
+              const rideClockStr =
+                hrs > 0
+                  ? `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+                  : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+
+              const syncBadge =
+                selectedClip.syncSource === 'gps'
+                  ? { label: 'GPS Locked', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' }
+                  : selectedClip.syncSource === 'clock'
+                  ? { label: 'Clock Synced', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' }
+                  : selectedClip.syncSource === 'manual'
+                  ? { label: 'Manual Lock', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' }
+                  : { label: 'Estimated', cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300' };
+
+              const setClipRideSec = (nextSec: number) => {
+                const clamped = Number(Math.max(0, Math.min(maxRideSec, nextSec)).toFixed(1));
+                onUpdateClip(selectedClip.id, {
+                  rideStartSec: clamped,
+                  syncSource: 'manual',
+                });
+              };
+
+              return (
+                <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                      <MapPin className="h-3.5 w-3.5 text-[#F59E0B]" />
+                      FIT &amp; Map Sync (This Clip)
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${syncBadge.cls}`}
+                    >
+                      {syncBadge.label}
+                    </span>
+                  </div>
+
+                  {/* Live telemetry readout at clip start */}
+                  <div className="grid grid-cols-4 gap-1 rounded border border-white/[0.07] bg-[#14171D] p-1.5 text-center">
+                    <div>
+                      <div className="text-[9px] uppercase text-slate-500">Ride</div>
+                      <div className="font-mono-tabular text-[11px] font-semibold text-slate-100">
+                        {rideClockStr}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[9px] uppercase text-slate-500">Dist</div>
+                      <div className="font-mono-tabular text-[11px] font-semibold text-[#F59E0B]">
+                        {distVal}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[9px] uppercase text-slate-500">Speed</div>
+                      <div className="font-mono-tabular text-[11px] font-semibold text-sky-300">
+                        {speedVal}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[9px] uppercase text-slate-500">Power</div>
+                      <div className="font-mono-tabular text-[11px] font-semibold text-emerald-300">
+                        {startSample ? `${Math.round(startSample.powerW)}W` : '0W'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Direct ride-position scrubber */}
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>Clip starts at ride time</span>
+                      <span className="font-mono-tabular text-slate-200">
+                        {rideClockStr} / {Math.floor(maxRideSec / 60)}m
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={maxRideSec}
+                      step={1}
+                      value={Math.round(currentClipRideSec)}
+                      onChange={(e) => setClipRideSec(parseFloat(e.target.value))}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  {/* Fine & coarse ride-position nudge buttons */}
+                  <div className="grid grid-cols-6 gap-1">
+                    {[
+                      { d: -60, lbl: '-1m' },
+                      { d: -10, lbl: '-10s' },
+                      { d: -1, lbl: '-1s' },
+                      { d: 1, lbl: '+1s' },
+                      { d: 10, lbl: '+10s' },
+                      { d: 60, lbl: '+1m' },
+                    ].map(({ d, lbl }) => (
+                      <button
+                        key={lbl}
+                        onClick={() => setClipRideSec(currentClipRideSec + d)}
+                        className="rounded border border-white/10 bg-[#14171D] py-1 font-mono-tabular text-[10px] text-slate-300 hover:border-white/25 hover:text-white"
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    onClick={onAutoSyncByClock}
+                    className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+                  >
+                    <Clock className="h-3.5 w-3.5" />
+                    Auto-Sync All Clips (GPS &amp; Clock)
+                  </button>
+                  <p className="text-[10px] leading-relaxed text-slate-500">
+                    Drag the slider above to place this clip on its exact road on the map — speed, power, and location update live.
+                  </p>
+                </div>
+              );
+            })()}
 
             {/* Telemetry-Synced Speed Ramping */}
             <div className="space-y-2 border-t border-white/[0.08] pt-3">
@@ -2015,14 +2178,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {/* ============== STACKED EXTRA AUDIO LAYER INSPECTOR ============== */}
         {selectedExtraAudio && (
-          <div className="space-y-4">
-            <div className="rounded-md border border-white/[0.08] bg-[#13161C] p-2.5 flex items-center justify-between gap-2">
+          <div className="space-y-3.5">
+            <div className="rounded-md border border-teal-500/30 bg-[#13161C] p-2.5 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="truncate text-xs font-semibold text-white">
                   {selectedExtraAudio.name}
                 </div>
-                <div className="font-mono-tabular text-[10px] text-slate-400">
-                  Audio Layer #{selectedExtraAudio.lane + 1} ·{' '}
+                <div className="font-mono-tabular text-[10px] text-teal-300/90">
+                  Track A{selectedExtraAudio.lane + 3} ·{' '}
                   {selectedExtraAudio.startTimeSec.toFixed(1)}s –{' '}
                   {selectedExtraAudio.endTimeSec.toFixed(1)}s
                 </div>
@@ -2030,25 +2193,69 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 onClick={() => onDeleteExtraAudio(selectedExtraAudio.id)}
                 className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
-                title="Remove audio layer"
+                title="Remove audio file"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            {/* Quick Clip Actions */}
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const dur = Math.max(0.5, selectedExtraAudio.endTimeSec - selectedExtraAudio.startTimeSec);
+                  const nextStart = Number(Math.max(0, playheadSec).toFixed(2));
+                  onUpdateExtraAudio(selectedExtraAudio.id, {
+                    startTimeSec: nextStart,
+                    endTimeSec: Number((nextStart + dur).toFixed(2)),
+                  });
+                }}
+                className="flex items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] px-2 py-1.5 text-[10.5px] font-medium text-slate-200 hover:border-teal-400/50 hover:text-white"
+                title="Move this audio clip to start at the current playhead"
+              >
+                <Clock className="h-3 w-3 text-teal-300" />
+                To Head
+              </button>
+              <button
+                type="button"
+                onClick={() => onSplitExtraAudio?.(selectedExtraAudio.id)}
+                disabled={
+                  playheadSec <= selectedExtraAudio.startTimeSec + 0.25 ||
+                  playheadSec >= selectedExtraAudio.endTimeSec - 0.25
+                }
+                className="flex items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] px-2 py-1.5 text-[10.5px] font-medium text-slate-200 hover:border-teal-400/50 hover:text-white disabled:opacity-40"
+                title="Split this audio file into two clips at the playhead"
+              >
+                <Scissors className="h-3 w-3 text-amber-300" />
+                Split
+              </button>
+              <button
+                type="button"
+                onClick={() => onDuplicateExtraAudio?.(selectedExtraAudio.id)}
+                className="flex items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] px-2 py-1.5 text-[10.5px] font-medium text-slate-200 hover:border-teal-400/50 hover:text-white"
+                title="Duplicate this audio clip"
+              >
+                <Copy className="h-3 w-3 text-sky-300" />
+                Copy
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
               <div>
                 <label className="mb-1 block text-[10px] text-slate-400">Start (s)</label>
                 <input
                   type="number"
                   min={0}
                   step={0.5}
-                  value={selectedExtraAudio.startTimeSec}
-                  onChange={(e) =>
+                  value={Number(selectedExtraAudio.startTimeSec.toFixed(2))}
+                  onChange={(e) => {
+                    const nextStart = Math.max(0, Number(e.target.value) || 0);
                     onUpdateExtraAudio(selectedExtraAudio.id, {
-                      startTimeSec: Math.max(0, Number(e.target.value) || 0),
-                    })
-                  }
+                      startTimeSec: nextStart,
+                      endTimeSec: Math.max(nextStart + 0.5, selectedExtraAudio.endTimeSec),
+                    });
+                  }}
                   className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
                 />
               </div>
@@ -2058,7 +2265,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   type="number"
                   min={selectedExtraAudio.startTimeSec + 0.5}
                   step={0.5}
-                  value={selectedExtraAudio.endTimeSec}
+                  value={Number(selectedExtraAudio.endTimeSec.toFixed(2))}
                   onChange={(e) =>
                     onUpdateExtraAudio(selectedExtraAudio.id, {
                       endTimeSec: Math.max(
@@ -2070,11 +2277,26 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
                 />
               </div>
+              <div>
+                <label className="mb-1 block text-[10px] text-slate-400">Offset (s)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={Number((selectedExtraAudio.trimStartSec ?? 0).toFixed(2))}
+                  onChange={(e) =>
+                    onUpdateExtraAudio(selectedExtraAudio.id, {
+                      trimStartSec: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </div>
             </div>
 
             <div>
               <div className="mb-1 flex justify-between text-[11px]">
-                <span className="text-slate-400">Layer Volume</span>
+                <span className="text-slate-400">Clip Volume</span>
                 <span className="font-mono-tabular text-slate-200">
                   {selectedExtraAudio.muted
                     ? 'Muted'
@@ -2096,6 +2318,41 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </div>
 
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400">Fade In (s)</span>
+                <input
+                  type="number"
+                  step={0.2}
+                  min={0}
+                  max={10}
+                  value={selectedExtraAudio.fadeInSec ?? 0.4}
+                  onChange={(e) =>
+                    onUpdateExtraAudio(selectedExtraAudio.id, {
+                      fadeInSec: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400">Fade Out (s)</span>
+                <input
+                  type="number"
+                  step={0.2}
+                  min={0}
+                  max={10}
+                  value={selectedExtraAudio.fadeOutSec ?? 0.6}
+                  onChange={(e) =>
+                    onUpdateExtraAudio(selectedExtraAudio.id, {
+                      fadeOutSec: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
+            </div>
+
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
               <input
                 type="checkbox"
@@ -2105,7 +2362,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 }
                 className="h-3.5 w-3.5 accent-[#2563EB]"
               />
-              Mute this audio layer
+              Mute this audio clip
             </label>
           </div>
         )}
@@ -2113,21 +2370,63 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {/* ============== MAIN MUSIC (A2) DURATION & VOLUME INSPECTOR ============== */}
         {isMusicSelected && (
           <div className="space-y-3.5">
-            <div className="rounded-md border border-cyan-500/30 bg-cyan-500/10 p-2.5">
-              <div className="truncate text-xs font-semibold text-white">
-                {project.audio.musicName || 'No Music Track Loaded'}
+            <div className="flex items-center justify-between gap-2 rounded-md border border-cyan-500/30 bg-cyan-500/10 p-2.5">
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-white">
+                  {project.audio.musicName || 'No Music Track Loaded'}
+                </div>
+                <div className="mt-0.5 font-mono-tabular text-[10px] text-cyan-200">
+                  Track A2 · {(project.audio.musicStartSec ?? 0).toFixed(1)}s –{' '}
+                  {project.audio.musicEndSec !== undefined
+                    ? `${project.audio.musicEndSec.toFixed(1)}s`
+                    : 'End'}
+                </div>
               </div>
-              <div className="mt-0.5 font-mono-tabular text-[10px] text-cyan-200">
-                Track A2 · {(project.audio.musicStartSec ?? 0).toFixed(1)}s –{' '}
-                {project.audio.musicEndSec !== undefined
-                  ? `${project.audio.musicEndSec.toFixed(1)}s`
-                  : 'End'}
-              </div>
+              {project.audio.musicName && onDeleteMusic && (
+                <button
+                  type="button"
+                  onClick={onDeleteMusic}
+                  className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
+                  title="Remove primary music track"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const curStart = project.audio.musicStartSec ?? 0;
+                  const nextStart = Number(Math.max(0, playheadSec).toFixed(2));
+                  const dur =
+                    project.audio.musicEndSec !== undefined
+                      ? Math.max(0.5, project.audio.musicEndSec - curStart)
+                      : undefined;
+                  onUpdateAudio({
+                    musicStartSec: nextStart,
+                    ...(dur !== undefined ? { musicEndSec: Number((nextStart + dur).toFixed(2)) } : {}),
+                  });
+                }}
+                className="flex items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] px-2 py-1.5 text-[10.5px] font-medium text-slate-200 hover:border-cyan-400/50 hover:text-white"
+              >
+                <Clock className="h-3 w-3 text-cyan-300" />
+                Move to Playhead
+              </button>
+              <button
+                type="button"
+                onClick={() => onSplitMusic?.()}
+                className="flex items-center justify-center gap-1 rounded border border-white/10 bg-[#20242B] px-2 py-1.5 text-[10.5px] font-medium text-slate-200 hover:border-cyan-400/50 hover:text-white"
+              >
+                <Scissors className="h-3 w-3 text-amber-300" />
+                Split at Playhead
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
               <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">Start (s)</span>
+                <span className="text-[10px] text-slate-400">Start (s)</span>
                 <input
                   type="number"
                   step={0.5}
@@ -2141,7 +2440,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">End (s)</span>
+                <span className="text-[10px] text-slate-400">End (s)</span>
                 <input
                   type="number"
                   step={0.5}
@@ -2163,13 +2462,30 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-slate-400">Offset (s)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={Number((project.audio.musicTrimStartSec ?? 0).toFixed(2))}
+                  onChange={(e) =>
+                    onUpdateAudio({
+                      musicTrimStartSec: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 font-mono-tabular text-xs text-white"
+                />
+              </label>
             </div>
 
             <div className="space-y-1">
               <div className="flex justify-between text-xs">
-                <span className="text-slate-400">Music Volume</span>
+                <span className="text-slate-400">Music Bus Volume</span>
                 <span className="font-mono-tabular text-slate-200">
-                  {project.audio.a2Muted ? 'MUTED' : `${Math.round(project.audio.a2Volume * 100)}%`}
+                  {project.audio.a2Muted || project.audio.primaryMusicMuted
+                    ? 'MUTED'
+                    : `${Math.round(project.audio.a2Volume * 100)}%`}
                 </span>
               </div>
               <input
@@ -2186,6 +2502,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 className="studio-slider w-full"
               />
             </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={Boolean(project.audio.primaryMusicMuted)}
+                onChange={(e) =>
+                  onUpdateAudio({ primaryMusicMuted: e.target.checked })
+                }
+                className="h-3.5 w-3.5 accent-[#2563EB]"
+              />
+              Mute only this music clip (keep other audio active)
+            </label>
 
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -2579,7 +2907,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
               >
                 <Clock className="h-3.5 w-3.5" />
-                Auto-Sync by Video / FIT Clock
+                Auto-Sync All Clips (GPS &amp; Clock)
               </button>
               <input
                 type="range"

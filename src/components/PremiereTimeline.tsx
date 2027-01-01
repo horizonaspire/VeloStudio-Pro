@@ -2195,7 +2195,11 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
   const v3RowHeight = v3GraphicRows === 1 ? 34 : v3GraphicRows * 25 + 6;
   const v2RowHeight = trackerLaneMap.rowCount === 1 ? 34 : trackerLaneMap.rowCount * 25 + 6;
   const voRowHeight = voVideoRowCount === 0 ? 0 : Math.max(32, voVideoRowCount * 25 + 6);
-  const a2RowHeight = extraAudioRowCount === 0 ? 34 : 32 + extraAudioRowCount * 25 + 4;
+  const hasPrimaryMusic = Boolean(project.audio.musicName);
+  const a2RowHeight =
+    extraAudioRowCount === 0
+      ? 34
+      : (hasPrimaryMusic ? 32 : 6) + extraAudioRowCount * 26 + 4;
 
   // Virtualized high-res SVG paths for T1 Telemetry Sync Curve
   const telemetryPaths = useMemo(() => {
@@ -4383,10 +4387,12 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   mStart + 0.4,
                   Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec)
                 );
+                const mTrim = Math.max(0, project.audio.musicTrimStartSec ?? 0);
                 const mLeft = mStart * pxPerSec;
                 const mWidth = Math.max(20, (mEnd - mStart) * pxPerSec);
                 const isMusicSel = selection?.kind === 'music';
                 const isMusicDragging = activeDragKey === 'music:music';
+                const isPrimaryMuted = project.audio.a2Muted || Boolean(project.audio.primaryMusicMuted);
                 const handleW = mWidth < 34 ? 'w-2' : 'w-3';
                 return (
                   <div
@@ -4395,7 +4401,7 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                     }
                     onContextMenu={(e) =>
                       openItemContextMenu(e, 'music', 'music', project.audio.musicName ?? 'Music', {
-                        muted: project.audio.a2Muted,
+                        muted: isPrimaryMuted,
                       })
                     }
                     onClick={(e) => {
@@ -4409,8 +4415,8 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                         ? 'cursor-crosshair'
                         : 'cursor-grab active:cursor-grabbing'
                     } ${
-                      project.audio.a2Muted
-                        ? 'border-white/10 bg-[#22252A] opacity-40'
+                      isPrimaryMuted
+                        ? 'border-white/15 bg-[#22252A] opacity-55'
                         : isMusicDragging
                         ? 'z-30 border-white bg-[#228192] ring-2 ring-white/75 shadow-lg'
                         : isMusicSel
@@ -4441,15 +4447,56 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                         />
                       ))}
                     </div>
+                    {/* Subtle beat markers scoped strictly inside the primary music clip */}
+                    {(project.beatSync?.dropTimesSec ?? []).map((dSec, i) => {
+                      const localX = (dSec - mTrim) * pxPerSec;
+                      if (localX < 4 || localX > mWidth - 4) return null;
+                      return (
+                        <span
+                          key={`drop-${i}`}
+                          title={`Beat Drop @ ${(mStart + dSec - mTrim).toFixed(1)}s`}
+                          style={{ left: `${localX}px` }}
+                          className="pointer-events-none absolute top-0 bottom-0 w-[1.5px] bg-amber-300/45"
+                        />
+                      );
+                    })}
                     <div
                       className="pointer-events-none absolute inset-x-0 h-[1px] bg-white/60"
                       style={{ top: `${Math.round((1 - project.audio.a2Volume * 0.8) * 100)}%` }}
                     />
-                    <div className="relative z-10 flex h-full items-center px-3">
-                      <span className="truncate rounded-[2px] bg-black/35 px-1.5 py-0.5 text-[9px] font-medium text-[#CCFBF1]">
+                    <div className="relative z-10 flex h-full items-center justify-between gap-1 px-3">
+                      <span className="truncate rounded-[2px] bg-black/40 px-1.5 py-0.5 text-[9px] font-medium text-[#CCFBF1]">
                         {project.audio.musicName}
                         {project.beatSync ? ` · ${project.beatSync.bpm} BPM` : ''}
                       </span>
+                      {mWidth >= 82 && (
+                        <div
+                          className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onToggleItemMute?.('music', 'music')}
+                            title={isPrimaryMuted ? 'Unmute this music clip' : 'Mute this music clip'}
+                            className="rounded bg-black/60 p-0.5 text-slate-200 hover:bg-black/85 hover:text-white"
+                          >
+                            {isPrimaryMuted ? (
+                              <VolumeX className="h-2.5 w-2.5 text-rose-400" />
+                            ) : (
+                              <Volume2 className="h-2.5 w-2.5 text-teal-300" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteItem?.('music', 'music')}
+                            title="Remove this music clip"
+                            className="rounded bg-black/60 p-0.5 text-slate-200 hover:bg-rose-600/80 hover:text-white"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <div
                       onMouseDown={(e) =>
@@ -4463,18 +4510,20 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                     </div>
                   </div>
                 );
-              })() : (
+              })() : extraAudios.length === 0 ? (
                 <div className="flex h-[30px] items-center px-3 text-[10px] text-[#5B5B66]">
                   Click + on A2 to add music or stack extra audio layers
                 </div>
-              )}
+              ) : null}
 
               {extraAudios.map((ea) => {
                 const left = ea.startTimeSec * pxPerSec;
                 const width = Math.max(20, (ea.endTimeSec - ea.startTimeSec) * pxPerSec);
                 const isSel = selection?.kind === 'extraAudio' && selection.id === ea.id;
                 const isDragging = activeDragKey === `extraAudio:${ea.id}`;
+                const isEaMuted = ea.muted || project.audio.a2Muted;
                 const handleW = width < 34 ? 'w-2' : 'w-3';
+                const topPx = (hasPrimaryMusic ? 33 : 4) + ea.lane * 26;
                 return (
                   <div
                     key={ea.id}
@@ -4500,15 +4549,15 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                     style={{
                       left: `${left}px`,
                       width: `${width}px`,
-                      top: `${33 + ea.lane * 25}px`,
-                      height: '22px',
+                      top: `${topPx}px`,
+                      height: '23px',
                     }}
                     className={`group absolute flex items-center overflow-hidden rounded-[2px] border text-left text-[10px] font-medium transition-colors ${
                       activeTool === 'razor'
                         ? 'cursor-crosshair'
                         : 'cursor-grab active:cursor-grabbing'
                     } ${
-                      ea.muted
+                      isEaMuted
                         ? 'border-white/15 bg-[#22252A] text-slate-400 opacity-55'
                         : isDragging
                         ? 'z-30 border-white bg-[#14B8A6] text-white ring-2 ring-white/75 shadow-lg'
@@ -4527,12 +4576,57 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                     >
                       <span className="h-2.5 w-[2px] rounded-full bg-white/40 group-hover:bg-white" />
                     </div>
-                    <span className="flex h-full items-center bg-black/30 pl-2.5 pr-1 font-mono-tabular text-[8px] font-bold text-teal-200">
+                    <div className="pointer-events-none absolute inset-0 flex items-center gap-[2px] px-1 opacity-30">
+                      {Array.from({
+                        length: Math.min(180, Math.max(8, Math.floor(width / 6))),
+                      }).map((_, i) => (
+                        <span
+                          key={i}
+                          className="w-[2px] shrink-0 rounded-full bg-teal-200"
+                          style={{
+                            height: `${24 + Math.abs(Math.sin(i * 0.53 + ea.lane + 0.7)) * 62}%`,
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <div
+                      className="pointer-events-none absolute inset-x-0 h-[1px] bg-white/55"
+                      style={{ top: `${Math.round((1 - ea.volume * 0.8) * 100)}%` }}
+                    />
+                    <span className="relative z-10 flex h-full items-center bg-black/35 pl-2.5 pr-1 font-mono-tabular text-[8px] font-bold text-teal-200">
                       A{ea.lane + 3}
                     </span>
-                    <span className="truncate px-1.5">
+                    <span className="relative z-10 min-w-0 flex-1 truncate px-1.5">
                       {ea.name} · {Math.round(ea.volume * 100)}%
                     </span>
+                    {width >= 82 && (
+                      <div
+                        className="relative z-20 mr-2.5 flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onToggleItemMute?.('extraAudio', ea.id)}
+                          title={ea.muted ? 'Unmute this audio clip' : 'Mute this audio clip'}
+                          className="rounded bg-black/60 p-0.5 text-slate-200 hover:bg-black/85 hover:text-white"
+                        >
+                          {ea.muted ? (
+                            <VolumeX className="h-2.5 w-2.5 text-rose-400" />
+                          ) : (
+                            <Volume2 className="h-2.5 w-2.5 text-teal-200" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteItem?.('extraAudio', ea.id)}
+                          title="Delete this audio clip"
+                          className="rounded bg-black/60 p-0.5 text-slate-200 hover:bg-rose-600/80 hover:text-white"
+                        >
+                          <Trash2 className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    )}
                     <div
                       onMouseDown={(e) =>
                         startItemTrim(e, 'extraAudio', ea.id, ea.name, 'right', ea.startTimeSec, ea.endTimeSec)
@@ -4546,29 +4640,6 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                   </div>
                 );
               })}
-
-              {(project.beatSync?.beatTimesSec ?? []).slice(0, 260).map((bSec, i) => {
-                const bx = (introDur + bSec) * pxPerSec;
-                if (bx > trackWidth) return null;
-                return (
-                  <span
-                    key={`bt-${i}`}
-                    className="pointer-events-none absolute top-0 bottom-0 w-[1px] bg-cyan-300/20"
-                    style={{ left: `${bx}px` }}
-                  />
-                );
-              })}
-              {(project.beatSync?.dropTimesSec ?? []).map((dSec, i) => (
-                <button
-                  key={`drop-${i}`}
-                  onClick={() => onSeek(introDur + dSec)}
-                  title={`Beat Drop @ ${(introDur + dSec).toFixed(1)}s`}
-                  style={{ left: `${(introDur + dSec) * pxPerSec}px` }}
-                  className="absolute top-1 z-10 -translate-x-1/2"
-                >
-                  <span className="block h-2 w-2 rotate-45 border border-black/70 bg-amber-400" />
-                </button>
-              ))}
             </div>
 
             {/* TRACK T1: TELEMETRY CURVE + DRAGGABLE HUD FADES & SYNC PILL */}

@@ -50,6 +50,7 @@ import {
   extractGoproGpmfTelemetry,
   parseTelemetryFile,
   readVideoCreationEpochMs,
+  readVideoSyncMetadata,
 } from '../engine/telemetryParser';
 import type {
   AspectRatio,
@@ -201,12 +202,17 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
   const extNeedsTranscode = TRANSCODE_EXT_RE.test(file.name);
 
   if (extNeedsTranscode) {
+    const syncMeta = await readVideoSyncMetadata(file, 15);
     return {
       id,
       file,
       name: file.name,
       videoUrl,
       durationSec: 15,
+      creationEpochMs: syncMeta.creationEpochMs,
+      creationSource: syncMeta.creationSource,
+      gpsLat: syncMeta.gpsLat,
+      gpsLon: syncMeta.gpsLon,
       needsTranscode: true,
       included: true,
       trimStartSec: 0,
@@ -265,7 +271,7 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
     vid.src = videoUrl;
   });
 
-  const creationEpochMs = await readVideoCreationEpochMs(file, probe.durationSec);
+  const syncMeta = await readVideoSyncMetadata(file, probe.durationSec);
 
   return {
     id,
@@ -273,7 +279,10 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
     name: file.name,
     videoUrl,
     durationSec: probe.durationSec,
-    creationEpochMs,
+    creationEpochMs: syncMeta.creationEpochMs,
+    creationSource: syncMeta.creationSource,
+    gpsLat: syncMeta.gpsLat,
+    gpsLon: syncMeta.gpsLon,
     needsTranscode: probe.needsTranscode,
     included: true,
     trimStartSec: 0,
@@ -2256,7 +2265,9 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                     );
                     const maxRideSec = ride ? Math.max(1, Math.floor(ride.summary.durationSec)) : 300;
                     const syncLabel =
-                      clip.syncSource === 'clock'
+                      clip.syncSource === 'gps'
+                        ? 'GPS Route-Locked'
+                        : clip.syncSource === 'clock'
                         ? 'UTC Clock-Synced'
                         : clip.syncSource === 'peak'
                         ? 'FIT Peak-Aligned'

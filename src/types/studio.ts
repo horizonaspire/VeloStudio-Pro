@@ -145,11 +145,15 @@ export interface VideoClip {
   demoImageUrl?: string;
   videoUrl?: string;
   creationEpochMs?: number; // Video clock timestamp for 1-click auto-sync
+  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  gpsLat?: number; // Embedded camera GPS latitude (e.g., iPhone QuickTime ISO6709)
+  gpsLon?: number; // Embedded camera GPS longitude
   sourceDurationSec: number;
   trimStartSec: number;
   trimEndSec: number;
   /** Optional explicit starting ride second inside the shared FIT/GPX file for multi-clip mixes */
   rideStartSec?: number;
+  syncSource?: 'gps' | 'clock' | 'manual' | 'spread' | 'peak';
   /** Optional explicit ride-phase timeline start (sec from 0) allowing black-space gaps on V1 */
   timelineStartSec?: number;
   speedMultiplier: number; // 0.5x to 8x
@@ -279,6 +283,8 @@ export interface ExtraAudioClip {
   endTimeSec: number;
   sourceDurationSec: number;
   trimStartSec?: number; // Source offset when start is clipped
+  fadeInSec?: number;
+  fadeOutSec?: number;
   volume: number; // 0..1
   muted: boolean;
   lane: number; // 0, 1, 2... for stacking multiple audio files
@@ -294,6 +300,7 @@ export interface AudioConfig {
   a2Solo: boolean;
   a2Locked: boolean;
   a2Volume: number;
+  primaryMusicMuted?: boolean; // Independently mute just the primary A2 clip without silencing extra audio tracks
   musicFadeInSec?: number;
   musicFadeOutSec?: number;
   musicStartSec?: number; // Full-timeline start for clipping Main Music (A2)
@@ -417,6 +424,9 @@ export interface MediaBinItem {
   demoImageUrl?: string;
   videoUrl?: string;
   creationEpochMs?: number;
+  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  gpsLat?: number;
+  gpsLon?: number;
   durationSec: number;
   inSec: number;
   outSec: number;

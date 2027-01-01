@@ -58,15 +58,17 @@ import {
   type SavedCustomPreset,
 } from './engine/storage';
 import {
-  computeClockAutoSyncOffsetMs,
   computeSequenceCardsLayout,
   computeTimelinePlacements,
   evaluateTelemetryAtTimelineTime,
   extractGoproGpmfTelemetry,
   mapRideTimeToTimeline,
   mapTimelineToRideTime,
+  matchClipToRide,
   parseTelemetryFile,
   readVideoCreationEpochMs,
+  readVideoSyncMetadata,
+  syncAllClipsToRide,
 } from './engine/telemetryParser';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useAppUpdater } from './hooks/useAppUpdater';
@@ -336,6 +338,8 @@ export default function App() {
   const mediaSourceMapRef = useRef<WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>>(
     new WeakMap()
   );
+  const mediaGainMapRef = useRef<WeakMap<HTMLMediaElement, GainNode>>(new WeakMap());
+  const pendingPlaySetRef = useRef<WeakSet<HTMLMediaElement>>(new WeakSet());
 
   const pwa = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -421,11 +425,15 @@ export default function App() {
         if (!ctx) return;
         if (mediaSourceMapRef.current.has(el)) return;
         const src = ctx.createMediaElementSource(el);
+        const elGain = ctx.createGain();
+        elGain.gain.value = 1;
         mediaSourceMapRef.current.set(el, src);
+        mediaGainMapRef.current.set(el, elGain);
+        src.connect(elGain);
         if (track === 'a1' && windFilterRef.current) {
-          src.connect(windFilterRef.current);
+          elGain.connect(windFilterRef.current);
         } else if (track === 'a2' && a2GainRef.current) {
-          src.connect(a2GainRef.current);
+          elGain.connect(a2GainRef.current);
         }
       } catch {
         // Fallback to native HTMLMediaElement audio output
@@ -764,20 +772,27 @@ export default function App() {
         attachVideoElement(clip.id, clip.videoUrl);
       }
     });
-    if (project.audio.musicUrl && !project.audio.musicUrl.startsWith('blob:')) {
+    if (project.audio.musicUrl) {
       if (!musicAudioRef.current) {
         musicAudioRef.current = new Audio();
-        musicAudioRef.current.crossOrigin = 'anonymous';
+        if (!project.audio.musicUrl.startsWith('blob:')) {
+          musicAudioRef.current.crossOrigin = 'anonymous';
+        }
       }
-      if (!musicAudioRef.current.src.endsWith(project.audio.musicUrl)) {
+      if (!musicAudioRef.current.src || !musicAudioRef.current.src.endsWith(project.audio.musicUrl)) {
+        if (!project.audio.musicUrl.startsWith('blob:')) {
+          musicAudioRef.current.crossOrigin = 'anonymous';
+        }
         musicAudioRef.current.src = project.audio.musicUrl;
         musicAudioRef.current.preload = 'auto';
       }
     }
     (project.extraAudioClips ?? []).forEach((ea) => {
-      if (ea.audioUrl && !ea.audioUrl.startsWith('blob:') && !extraAudioElsRef.current.has(ea.id)) {
+      if (ea.audioUrl && !extraAudioElsRef.current.has(ea.id)) {
         const audioEl = new Audio(ea.audioUrl);
-        audioEl.crossOrigin = 'anonymous';
+        if (!ea.audioUrl.startsWith('blob:')) {
+          audioEl.crossOrigin = 'anonymous';
+        }
         audioEl.preload = 'auto';
         extraAudioElsRef.current.set(ea.id, audioEl);
       }
@@ -869,6 +884,30 @@ export default function App() {
           ? 175
           : 20;
     }
+    const safePlayMedia = (media: HTMLMediaElement, allowMutedAutoplayFallback: boolean) => {
+      if (!media.paused || pendingPlaySetRef.current.has(media)) return;
+      pendingPlaySetRef.current.add(media);
+      const p = media.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          pendingPlaySetRef.current.delete(media);
+        }).catch((err: unknown) => {
+          pendingPlaySetRef.current.delete(media);
+          // Only mute if the browser genuinely blocked unmuted autoplay (NEVER mute on AbortError!)
+          const errName =
+            err && typeof err === 'object' && 'name' in err
+              ? String((err as { name?: unknown }).name)
+              : '';
+          if (allowMutedAutoplayFallback && errName === 'NotAllowedError') {
+            media.muted = true;
+            media.play().catch(() => {});
+          }
+        });
+      } else {
+        pendingPlaySetRef.current.delete(media);
+      }
+    };
+
     if (a1GainRef.current) {
       const clipVol = activePlacement ? activePlacement.clip.volume : 1;
       a1GainRef.current.gain.value = a1EffectiveMuted
@@ -876,20 +915,22 @@ export default function App() {
         : Math.max(0, Math.min(1.5, project.audio.a1Volume * clipVol));
     }
     if (a2GainRef.current) {
-      const fadeIn = project.audio.musicFadeInSec ?? 1.2;
-      const fadeOut = project.audio.musicFadeOutSec ?? 2.0;
-      let fadeMult = 1;
-      if (fadeIn > 0 && playheadSec < fadeIn) {
-        fadeMult = Math.min(fadeMult, Math.max(0, playheadSec / fadeIn));
-      }
-      const rem = fullTimelineSec - playheadSec;
-      if (fadeOut > 0 && rem < fadeOut) {
-        fadeMult = Math.min(fadeMult, Math.max(0, rem / fadeOut));
-      }
       a2GainRef.current.gain.value = a2EffectiveMuted
         ? 0
-        : Math.max(0, Math.min(1.5, project.audio.a2Volume * fadeMult));
+        : Math.max(0, Math.min(1.5, project.audio.a2Volume));
     }
+
+    // Identify upcoming V1 clip within 1.5s of current cut so we can pre-decode its first frame smoothly
+    const activePlacementIdx = activePlacement
+      ? placements.findIndex((p) => p.clip.id === activePlacement.clip.id)
+      : -1;
+    const nextPlacement =
+      activePlacementIdx >= 0 && activePlacementIdx + 1 < placements.length
+        ? placements[activePlacementIdx + 1]
+        : undefined;
+    const nearCutToNext =
+      Boolean(activePlacement && nextPlacement) &&
+      activePlacement!.timelineEndSec - rideTlSec <= 1.5;
 
     videoElementsRef.current.forEach((vid, clipId) => {
       const ovClip = (project.overlayVideoClips ?? []).find((ov) => ov.id === clipId);
@@ -898,10 +939,18 @@ export default function App() {
           const localSrc = ovClip.trimStartSec + (rideTlSec - ovClip.startTimeSec);
           vid.playbackRate = 1;
           const routedViaWebAudio = mediaSourceMapRef.current.has(vid);
-          vid.muted = routedViaWebAudio ? false : ovClip.muted || a1EffectiveMuted;
-          vid.volume = routedViaWebAudio ? 1 : Math.max(0, Math.min(1, ovClip.volume));
-          const maxDrift = isPlaying ? 0.45 : 0.05;
-          if (Math.abs(vid.currentTime - localSrc) > maxDrift) {
+          const ovMuted = ovClip.muted || a1EffectiveMuted;
+          const ovGainNode = mediaGainMapRef.current.get(vid);
+          if (routedViaWebAudio && ovGainNode) {
+            vid.muted = false;
+            vid.volume = 1;
+            ovGainNode.gain.value = ovMuted ? 0 : Math.max(0, Math.min(1, ovClip.volume));
+          } else {
+            vid.muted = ovMuted;
+            vid.volume = Math.max(0, Math.min(1, ovClip.volume));
+          }
+          const maxDrift = isPlaying ? 0.85 : 0.05;
+          if (!vid.seeking && Math.abs(vid.currentTime - localSrc) > maxDrift) {
             try {
               const bounded =
                 Number.isFinite(vid.duration) && vid.duration > 0
@@ -913,10 +962,7 @@ export default function App() {
             }
           }
           if (isPlaying && vid.paused) {
-            vid.play().catch(() => {
-              vid.muted = true;
-              vid.play().catch(() => {});
-            });
+            safePlayMedia(vid, true);
           } else if (!isPlaying && !vid.paused) {
             vid.pause();
           }
@@ -933,13 +979,21 @@ export default function App() {
             activePlacement.clip.speedMultiplier;
         vid.playbackRate = Math.max(0.5, Math.min(8, activePlacement.clip.speedMultiplier));
         const routedViaWebAudio = mediaSourceMapRef.current.has(vid);
-        vid.muted = routedViaWebAudio ? false : a1EffectiveMuted;
-        vid.volume = routedViaWebAudio
-          ? 1
-          : Math.max(0, Math.min(1, project.audio.a1Volume * activePlacement.clip.volume));
+        const clipGainNode = mediaGainMapRef.current.get(vid);
+        if (routedViaWebAudio && clipGainNode) {
+          vid.muted = false;
+          vid.volume = 1;
+          clipGainNode.gain.value = a1EffectiveMuted ? 0 : 1;
+        } else {
+          vid.muted = a1EffectiveMuted;
+          vid.volume = Math.max(
+            0,
+            Math.min(1, project.audio.a1Volume * activePlacement.clip.volume)
+          );
+        }
 
-        const maxDrift = isPlaying ? 0.45 : 0.04;
-        if (Math.abs(vid.currentTime - localSrc) > maxDrift) {
+        const maxDrift = isPlaying ? 0.85 : 0.04;
+        if (!vid.seeking && Math.abs(vid.currentTime - localSrc) > maxDrift) {
           try {
             const bounded =
               Number.isFinite(vid.duration) && vid.duration > 0
@@ -951,16 +1005,29 @@ export default function App() {
           }
         }
         if (isPlaying && vid.paused) {
-          vid.play().catch(() => {
-            // Autoplay fallback if unmuted audio was blocked
-            vid.muted = true;
-            vid.play().catch(() => {});
-          });
+          safePlayMedia(vid, true);
         } else if (!isPlaying && !vid.paused) {
           vid.pause();
         }
       } else {
         if (!vid.paused) vid.pause();
+        // Pre-position the next clip's first frame right before a cut so cut-to-cut playback never flashes "Preparing"
+        if (
+          nearCutToNext &&
+          nextPlacement &&
+          nextPlacement.clip.id === clipId &&
+          !vid.seeking &&
+          vid.readyState >= 1
+        ) {
+          const targetStart = Math.max(0, nextPlacement.clip.trimStartSec);
+          if (Math.abs(vid.currentTime - targetStart) > 0.15) {
+            try {
+              vid.currentTime = targetStart;
+            } catch {
+              // ignore
+            }
+          }
+        }
       }
     });
 
@@ -973,7 +1040,7 @@ export default function App() {
         Number.isFinite(rearVid.duration) && rearVid.duration > 0
           ? rearTarget % rearVid.duration
           : rearTarget;
-      if (Math.abs(rearVid.currentTime - bounded) > (isPlaying ? 0.45 : 0.06)) {
+      if (!rearVid.seeking && Math.abs(rearVid.currentTime - bounded) > (isPlaying ? 0.85 : 0.06)) {
         try {
           rearVid.currentTime = bounded;
         } catch {
@@ -981,7 +1048,7 @@ export default function App() {
         }
       }
       if (isPlaying && rearVid.paused) {
-        rearVid.play().catch(() => {});
+        safePlayMedia(rearVid, false);
       } else if (!isPlaying && !rearVid.paused) {
         rearVid.pause();
       }
@@ -989,15 +1056,15 @@ export default function App() {
       rearVid.pause();
     }
 
-    // Music Track A2 sync (respects custom start/end clip range, trim offset, and fade-in/out)
+    // Music Track A2 sync (respects custom start/end clip range, trim offset, independent mute, and fade-in/out)
     const music = musicAudioRef.current;
     if (music && project.audio.musicUrl) {
       const mStart = Math.max(0, project.audio.musicStartSec ?? 0);
       const mEnd = Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec);
       const mTrim = Math.max(0, project.audio.musicTrimStartSec ?? 0);
       const inMusicRange = playheadSec >= mStart && playheadSec < mEnd;
+      const primaryMuted = Boolean(project.audio.primaryMusicMuted) || a2EffectiveMuted;
       const routedViaWebAudio = mediaSourceMapRef.current.has(music);
-      music.muted = routedViaWebAudio ? false : a2EffectiveMuted;
       const fadeIn = project.audio.musicFadeInSec ?? 0;
       const fadeOut = project.audio.musicFadeOutSec ?? 2.0;
       const elapsedInMusic = playheadSec - mStart;
@@ -1009,13 +1076,19 @@ export default function App() {
       if (fadeOut > 0 && remInMusic < fadeOut) {
         fadeMult = Math.min(fadeMult, Math.max(0, remInMusic / fadeOut));
       }
-      music.volume = routedViaWebAudio
-        ? 1
-        : Math.max(0, Math.min(1, project.audio.a2Volume * fadeMult));
+      const musicGainNode = mediaGainMapRef.current.get(music);
+      if (routedViaWebAudio && musicGainNode) {
+        music.muted = false;
+        music.volume = 1;
+        musicGainNode.gain.value = primaryMuted ? 0 : Math.max(0, Math.min(1, fadeMult));
+      } else {
+        music.muted = primaryMuted;
+        music.volume = Math.max(0, Math.min(1, project.audio.a2Volume * fadeMult));
+      }
       if (inMusicRange) {
         const musicDur = Math.max(1, Number.isFinite(music.duration) && music.duration > 0 ? music.duration : 60);
         const targetMusicSec = (mTrim + elapsedInMusic) % musicDur;
-        if (Math.abs(music.currentTime - targetMusicSec) > (isPlaying ? 0.5 : 0.12)) {
+        if (!music.seeking && Math.abs(music.currentTime - targetMusicSec) > (isPlaying ? 0.75 : 0.12)) {
           try {
             music.currentTime = targetMusicSec;
           } catch {
@@ -1023,7 +1096,7 @@ export default function App() {
           }
         }
         if (isPlaying && music.paused) {
-          music.play().catch(() => {});
+          safePlayMedia(music, false);
         } else if (!isPlaying && !music.paused) {
           music.pause();
         }
@@ -1037,29 +1110,36 @@ export default function App() {
       const el = extraAudioElsRef.current.get(ea.id);
       if (!el) return;
       const inRange = playheadSec >= ea.startTimeSec && playheadSec < ea.endTimeSec;
+      const eaMuted = ea.muted || a2EffectiveMuted;
       const routedViaWebAudio = mediaSourceMapRef.current.has(el);
-      el.muted = routedViaWebAudio ? false : ea.muted || a2EffectiveMuted;
       const elapsedEa = playheadSec - ea.startTimeSec;
       const remEa = ea.endTimeSec - playheadSec;
       const clipDurEa = Math.max(0.5, ea.endTimeSec - ea.startTimeSec);
-      const edgeFade = Math.min(0.6, clipDurEa * 0.15);
+      const fadeInEa = ea.fadeInSec ?? Math.min(0.4, clipDurEa * 0.12);
+      const fadeOutEa = ea.fadeOutSec ?? Math.min(0.6, clipDurEa * 0.15);
       let eaFadeMult = 1;
-      if (edgeFade > 0 && elapsedEa < edgeFade) {
-        eaFadeMult = Math.min(eaFadeMult, Math.max(0, elapsedEa / edgeFade));
+      if (fadeInEa > 0 && elapsedEa < fadeInEa) {
+        eaFadeMult = Math.min(eaFadeMult, Math.max(0, elapsedEa / fadeInEa));
       }
-      if (edgeFade > 0 && remEa < edgeFade) {
-        eaFadeMult = Math.min(eaFadeMult, Math.max(0, remEa / edgeFade));
+      if (fadeOutEa > 0 && remEa < fadeOutEa) {
+        eaFadeMult = Math.min(eaFadeMult, Math.max(0, remEa / fadeOutEa));
       }
-      el.volume = routedViaWebAudio
-        ? 1
-        : Math.max(0, Math.min(1, ea.volume * project.audio.a2Volume * eaFadeMult));
+      const elGainNode = mediaGainMapRef.current.get(el);
+      if (routedViaWebAudio && elGainNode) {
+        el.muted = false;
+        el.volume = 1;
+        elGainNode.gain.value = eaMuted ? 0 : Math.max(0, Math.min(1, ea.volume * eaFadeMult));
+      } else {
+        el.muted = eaMuted;
+        el.volume = Math.max(0, Math.min(1, ea.volume * project.audio.a2Volume * eaFadeMult));
+      }
       if (inRange) {
         const localTarget = Math.max(0, (ea.trimStartSec ?? 0) + elapsedEa);
         const bounded =
           Number.isFinite(el.duration) && el.duration > 0
             ? localTarget % Math.max(1, el.duration)
             : localTarget;
-        if (Math.abs(el.currentTime - bounded) > (isPlaying ? 0.45 : 0.08)) {
+        if (!el.seeking && Math.abs(el.currentTime - bounded) > (isPlaying ? 0.75 : 0.08)) {
           try {
             el.currentTime = bounded;
           } catch {
@@ -1067,7 +1147,7 @@ export default function App() {
           }
         }
         if (isPlaying && el.paused) {
-          el.play().catch(() => {});
+          safePlayMedia(el, false);
         } else if (!isPlaying && !el.paused) {
           el.pause();
         }
@@ -1618,21 +1698,55 @@ export default function App() {
     );
   };
 
-  const handleAutoSyncByClock = () => {
-    const primaryClip = project.clips[0];
-    if (primaryClip?.creationEpochMs && ride.startEpochMs) {
-      const res = computeClockAutoSyncOffsetMs(
-        primaryClip.creationEpochMs,
-        ride.startEpochMs,
-        ride.summary.durationSec
-      );
-      setProject((prev) => ({ ...prev, syncOffsetMs: res.offsetMs }));
-      notify(res.reason);
+  const handleAutoSyncByClock = async () => {
+    if (project.clips.length === 0) {
+      setProject((prev) => ({ ...prev, syncOffsetMs: 0 }));
+      notify('Aligned timeline sync to 0.00s.');
       return;
     }
+
+    // Re-scan embedded QuickTime ISO date + GPS coordinates from any available local File handles
+    const enrichedClips: VideoClip[] = await Promise.all(
+      project.clips.map(async (clip) => {
+        const rawFile = rawFileMapRef.current.get(clip.id);
+        if (rawFile && (clip.gpsLat === undefined || !clip.creationSource)) {
+          try {
+            const meta = await readVideoSyncMetadata(rawFile, clip.sourceDurationSec);
+            return {
+              ...clip,
+              creationEpochMs: meta.creationEpochMs,
+              creationSource: meta.creationSource,
+              gpsLat: meta.gpsLat,
+              gpsLon: meta.gpsLon,
+            };
+          } catch {
+            return clip;
+          }
+        }
+        return clip;
+      })
+    );
+
+    const hasRealSyncMeta = enrichedClips.some(
+      (c) =>
+        (typeof c.gpsLat === 'number' && typeof c.gpsLon === 'number') ||
+        (c.creationEpochMs && ride.startEpochMs)
+    );
+
+    if (hasRealSyncMeta) {
+      const synced = syncAllClipsToRide(enrichedClips, ride, { preserveManual: false });
+      setProject((prev) => ({
+        ...prev,
+        clips: synced.clips,
+        syncOffsetMs: 0,
+      }));
+      notify(synced.summary);
+      return;
+    }
+
     setProject((prev) => ({ ...prev, syncOffsetMs: 0 }));
     notify(
-      'Clock Auto-Sync aligned to 0.00s. Import a camera MP4/MOV + .FIT/.GPX file to match UTC timestamps automatically.'
+      'Aligned sync to 0.00s. Relink or import original camera MP4/MOV clips with your .FIT file for automatic GPS & clock lock, or adjust any clip’s FIT Ride Position in the Clip Inspector.'
     );
   };
 
@@ -1776,13 +1890,39 @@ export default function App() {
       const needsImmediateTranscode = /\.(mkv|avi|mts|m2ts|insv|360|ts|flv|wmv)$/.test(lower);
       const url = URL.createObjectURL(file);
 
-      const insertClip = (dur: number, creationEpochMs?: number) => {
+      const insertClip = (
+        dur: number,
+        syncMeta?: {
+          creationEpochMs: number;
+          creationSource: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+          gpsLat?: number;
+          gpsLon?: number;
+        }
+      ) => {
+        const matched = syncMeta
+          ? matchClipToRide(
+              {
+                creationEpochMs: syncMeta.creationEpochMs,
+                creationSource: syncMeta.creationSource,
+                gpsLat: syncMeta.gpsLat,
+                gpsLon: syncMeta.gpsLon,
+                trimStartSec: 0,
+              },
+              ride
+            )
+          : null;
+
         const newClip: VideoClip = {
           id: clipId,
           name: file.name,
           sourceType: 'file',
           videoUrl: url,
-          creationEpochMs,
+          creationEpochMs: syncMeta?.creationEpochMs,
+          creationSource: syncMeta?.creationSource,
+          gpsLat: syncMeta?.gpsLat,
+          gpsLon: syncMeta?.gpsLon,
+          rideStartSec: matched?.matched ? matched.rideStartSec : undefined,
+          syncSource: matched?.matched ? matched.syncSource : undefined,
           sourceDurationSec: dur,
           trimStartSec: 0,
           trimEndSec: dur,
@@ -1806,7 +1946,9 @@ export default function App() {
       };
 
       if (needsImmediateTranscode) {
-        insertClip(15);
+        void readVideoSyncMetadata(file, 15).then((syncMeta) => {
+          insertClip(15, syncMeta);
+        });
         void transcodeFileToPlayableUrl(file, clipId);
         return;
       }
@@ -1817,7 +1959,9 @@ export default function App() {
       // Fallback timer: if browser can't parse codec metadata within 2.6s, auto-transcode via FFmpeg
       const probeTimer = window.setTimeout(() => {
         if (!handledMetadata) {
-          insertClip(15);
+          void readVideoSyncMetadata(file, 15).then((syncMeta) => {
+            if (!handledMetadata) insertClip(15, syncMeta);
+          });
           void transcodeFileToPlayableUrl(file, clipId);
         }
       }, 2600);
@@ -1826,7 +1970,9 @@ export default function App() {
         window.clearTimeout(probeTimer);
         if (!handledMetadata) {
           handledMetadata = true;
-          insertClip(15);
+          void readVideoSyncMetadata(file, 15).then((syncMeta) => {
+            insertClip(15, syncMeta);
+          });
         }
         void transcodeFileToPlayableUrl(file, clipId);
       };
@@ -1835,8 +1981,8 @@ export default function App() {
         window.clearTimeout(probeTimer);
         handledMetadata = true;
         const dur = Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 15;
-        const creationEpochMs = await readVideoCreationEpochMs(file, dur);
-        insertClip(dur, creationEpochMs);
+        const syncMeta = await readVideoSyncMetadata(file, dur);
+        insertClip(dur, syncMeta);
 
         // Verify browser can actually decode frames (catches Windows HEVC .MOV where metadata loads but frames never render)
         watchClipPlayability(clipId, file, video);
@@ -1996,6 +2142,38 @@ export default function App() {
     }));
     const video = attachVideoElement(clipId, url);
     watchClipPlayability(clipId, file, video);
+
+    // Immediately extract QuickTime ISO date + GPS coordinates from the relinked file so FIT & Map lock accurately
+    void readVideoSyncMetadata(file, 15).then((syncMeta) => {
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const match = matchClipToRide(
+            {
+              creationEpochMs: syncMeta.creationEpochMs,
+              creationSource: syncMeta.creationSource,
+              gpsLat: syncMeta.gpsLat,
+              gpsLon: syncMeta.gpsLon,
+              trimStartSec: c.trimStartSec,
+            },
+            ride
+          );
+          const shouldApplySync = match.matched && c.syncSource !== 'manual';
+          return {
+            ...c,
+            creationEpochMs: syncMeta.creationEpochMs,
+            creationSource: syncMeta.creationSource,
+            gpsLat: syncMeta.gpsLat,
+            gpsLon: syncMeta.gpsLon,
+            ...(shouldApplySync
+              ? { rideStartSec: match.rideStartSec, syncSource: match.syncSource }
+              : {}),
+          };
+        }),
+      }));
+    });
+
     video.onloadedmetadata = () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 15;
       setProject((prev) => ({
@@ -2241,18 +2419,36 @@ export default function App() {
         notify(`Loaded Ghost PR track: ${parsed.name} (${parsed.samples.length} samples)`);
       } else {
         setRide(parsed);
-        const primaryClip = project.clips[0];
-        let nextSyncMs = 0;
-        let syncNote = '0.0s';
-        if (primaryClip?.creationEpochMs && parsed.startEpochMs) {
-          const sync = computeClockAutoSyncOffsetMs(
-            primaryClip.creationEpochMs,
-            parsed.startEpochMs,
-            parsed.summary.durationSec
-          );
-          nextSyncMs = sync.offsetMs;
-          syncNote = sync.matched ? 'Auto-Synced' : '0.0s';
-        }
+
+        // Enrich any clips that have raw File handles on disk with QuickTime ISO date + GPS before syncing
+        const enrichedClips: VideoClip[] = await Promise.all(
+          project.clips.map(async (clip) => {
+            const rawFile = rawFileMapRef.current.get(clip.id);
+            if (rawFile && (clip.gpsLat === undefined || !clip.creationSource)) {
+              try {
+                const meta = await readVideoSyncMetadata(rawFile, clip.sourceDurationSec);
+                return {
+                  ...clip,
+                  creationEpochMs: meta.creationEpochMs,
+                  creationSource: meta.creationSource,
+                  gpsLat: meta.gpsLat,
+                  gpsLon: meta.gpsLon,
+                };
+              } catch {
+                return clip;
+              }
+            }
+            return clip;
+          })
+        );
+
+        const synced = syncAllClipsToRide(enrichedClips, parsed, { preserveManual: false });
+        const syncNote =
+          synced.gpsCount > 0 || synced.clockCount > 0
+            ? `${synced.gpsCount > 0 ? `${synced.gpsCount} GPS` : ''}${
+                synced.gpsCount > 0 && synced.clockCount > 0 ? ' + ' : ''
+              }${synced.clockCount > 0 ? `${synced.clockCount} Clock` : ''} synced`
+            : '0.0s';
 
         // Auto-link Lead .GPX / .FIT / .FITT filename to Peloton Roster (e.g. Balo.gpx -> Balo)
         const extractedLead = extractRiderNameFromFitFilename(file.name);
@@ -2276,7 +2472,8 @@ export default function App() {
           );
           return {
             ...prev,
-            syncOffsetMs: nextSyncMs,
+            clips: synced.clips,
+            syncOffsetMs: 0,
             introSlate: prev.introSlate
               ? {
                   ...prev.introSlate,
@@ -2398,11 +2595,13 @@ export default function App() {
 
       setProject((prev) => ({
         ...prev,
+        beatSync: undefined,
         audio: {
           ...prev.audio,
           musicName: first.name,
           musicUrl: firstUrl,
           a2Muted: false,
+          primaryMusicMuted: false,
           musicStartSec: 0,
           musicEndSec: undefined,
           musicTrimStartSec: 0,
@@ -2554,18 +2753,20 @@ export default function App() {
         musicAudioRef.current.pause();
         musicAudioRef.current.removeAttribute('src');
       }
-      // Promote first extra audio clip to primary if one exists? No, keep clear and simple: just clear primary
       setProject((prev) => ({
         ...prev,
+        beatSync: undefined,
         audio: {
           ...prev.audio,
           musicName: null,
           musicUrl: null,
+          primaryMusicMuted: false,
           musicStartSec: 0,
           musicEndSec: undefined,
           musicTrimStartSec: 0,
         },
       }));
+      if (selection?.kind === 'music') setSelection(null);
       notify('Removed primary music track from Track A2.');
       return;
     }
@@ -2578,14 +2779,15 @@ export default function App() {
       ...prev,
       extraAudioClips: (prev.extraAudioClips ?? []).filter((ea) => ea.id !== target),
     }));
-    notify('Removed extra music track from timeline.');
+    if (selection?.kind === 'extraAudio' && selection.id === target) setSelection(null);
+    notify('Removed audio track from timeline.');
   };
 
   const handleToggleMusicTrackMute = (target: 'primary' | string) => {
     if (target === 'primary') {
       setProject((prev) => ({
         ...prev,
-        audio: { ...prev.audio, a2Muted: !prev.audio.a2Muted },
+        audio: { ...prev.audio, primaryMusicMuted: !prev.audio.primaryMusicMuted },
       }));
       return;
     }
@@ -3356,13 +3558,18 @@ export default function App() {
       return;
     }
     if (kind === 'music') {
-      if (musicAudioRef.current) musicAudioRef.current.pause();
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        musicAudioRef.current.removeAttribute('src');
+      }
       setProject((prev) => ({
         ...prev,
+        beatSync: undefined,
         audio: {
           ...prev.audio,
           musicUrl: null,
           musicName: null,
+          primaryMusicMuted: false,
           musicStartSec: undefined,
           musicEndSec: undefined,
           musicTrimStartSec: undefined,
@@ -3482,7 +3689,7 @@ export default function App() {
     if (kind === 'music') {
       setProject((prev) => ({
         ...prev,
-        audio: { ...prev.audio, a2Muted: !prev.audio.a2Muted },
+        audio: { ...prev.audio, primaryMusicMuted: !prev.audio.primaryMusicMuted },
       }));
     } else if (kind === 'overlayVideo') {
       setProject((prev) => ({
@@ -3639,16 +3846,46 @@ export default function App() {
     if (kind === 'music') {
       const mStart = Math.max(0, project.audio.musicStartSec ?? 0);
       const mEnd = Math.min(fullTimelineSec, project.audio.musicEndSec ?? fullTimelineSec);
-      if (splitSec <= mStart + minSpan || splitSec >= mEnd - minSpan) return;
-      // Clip start of music track to cursor when splitting in first half, else clip end
-      if (splitSec - mStart <= mEnd - splitSec) {
-        handleTrimMusic(splitSec, mEnd);
-        notify(`Clipped music start to ${splitSec.toFixed(2)}s.`);
-      } else {
-        handleTrimMusic(mStart, splitSec);
-        notify(`Clipped music end to ${splitSec.toFixed(2)}s.`);
+      if (splitSec <= mStart + minSpan || splitSec >= mEnd - minSpan || !project.audio.musicUrl) return;
+      const splitQ = Number(splitSec.toFixed(3));
+      const rightId = `music-cut-${Date.now().toString(36).slice(-4)}`;
+      const rightTrimStart = Number(((project.audio.musicTrimStartSec ?? 0) + (splitQ - mStart)).toFixed(3));
+      const rightLane = pickNextFreeLane(project.extraAudioClips ?? [], splitQ, mEnd);
+      const rightAudioEl = new Audio(project.audio.musicUrl);
+      if (!project.audio.musicUrl.startsWith('blob:')) {
+        rightAudioEl.crossOrigin = 'anonymous';
       }
-      setSelection({ kind: 'music' });
+      rightAudioEl.preload = 'auto';
+      extraAudioElsRef.current.set(rightId, rightAudioEl);
+
+      const rightClip: ExtraAudioClip = {
+        id: rightId,
+        name: `${project.audio.musicName ?? 'Music'} (Part 2)`,
+        audioUrl: project.audio.musicUrl,
+        startTimeSec: splitQ,
+        endTimeSec: Number(mEnd.toFixed(3)),
+        sourceDurationSec:
+          musicAudioRef.current && Number.isFinite(musicAudioRef.current.duration) && musicAudioRef.current.duration > 0.5
+            ? Number(musicAudioRef.current.duration.toFixed(2))
+            : Math.max(10, mEnd - mStart),
+        trimStartSec: rightTrimStart,
+        fadeInSec: 0,
+        fadeOutSec: project.audio.musicFadeOutSec ?? 1.5,
+        volume: 1,
+        muted: Boolean(project.audio.primaryMusicMuted),
+        lane: rightLane,
+      };
+
+      setProject((prev) => ({
+        ...prev,
+        audio: {
+          ...prev.audio,
+          musicEndSec: splitQ,
+        },
+        extraAudioClips: [...(prev.extraAudioClips ?? []), rightClip],
+      }));
+      setSelection({ kind: 'extraAudio', id: rightId });
+      notify(`Split music track at ${splitQ.toFixed(2)}s into two editable clips.`);
     }
   };
 
@@ -4828,11 +5065,20 @@ export default function App() {
         if (resolved) return;
         resolved = true;
         const dur = Number.isFinite(probe.duration) && probe.duration > 0.5 ? Number(probe.duration.toFixed(2)) : 15;
-        const creationEpochMs = await readVideoCreationEpochMs(file, dur);
+        const syncMeta = await readVideoSyncMetadata(file, dur);
         setMediaBin((prev) =>
           prev.map((b) =>
             b.id === binId
-              ? { ...b, durationSec: dur, inSec: 0, outSec: dur, creationEpochMs }
+              ? {
+                  ...b,
+                  durationSec: dur,
+                  inSec: 0,
+                  outSec: dur,
+                  creationEpochMs: syncMeta.creationEpochMs,
+                  creationSource: syncMeta.creationSource,
+                  gpsLat: syncMeta.gpsLat,
+                  gpsLon: syncMeta.gpsLon,
+                }
               : b
           )
         );
@@ -4886,6 +5132,17 @@ export default function App() {
       }
     }
 
+    const matched = matchClipToRide(
+      {
+        creationEpochMs: item.creationEpochMs,
+        creationSource: item.creationSource,
+        gpsLat: item.gpsLat,
+        gpsLon: item.gpsLon,
+        trimStartSec: trimStart,
+      },
+      ride
+    );
+
     const newClip: VideoClip = {
       id: clipId,
       name: item.name,
@@ -4894,6 +5151,11 @@ export default function App() {
       demoImageUrl: item.demoImageUrl,
       videoUrl: item.videoUrl,
       creationEpochMs: item.creationEpochMs,
+      creationSource: item.creationSource,
+      gpsLat: item.gpsLat,
+      gpsLon: item.gpsLon,
+      rideStartSec: matched.matched ? matched.rideStartSec : undefined,
+      syncSource: matched.matched ? matched.syncSource : undefined,
       sourceDurationSec: item.durationSec,
       trimStartSec: Number(trimStart.toFixed(2)),
       trimEndSec: Number(trimEnd.toFixed(2)),
@@ -6485,6 +6747,10 @@ export default function App() {
             }));
             setSelection(null);
           }}
+          onSplitExtraAudio={(audioId) => handleSplitItemAt('extraAudio', audioId, playheadSec)}
+          onDuplicateExtraAudio={(audioId) => handleDuplicateItem('extraAudio', audioId)}
+          onSplitMusic={() => handleSplitItemAt('music', 'music', playheadSec)}
+          onDeleteMusic={() => handleRemoveMusicTrack('primary')}
           onUpdateHud={updateHud}
           onResetWidgets={() => updateHud({ widgets: createDefaultWidgetOffsets() })}
           onUpdateMvrCard={handleUpdateMvrCard}
