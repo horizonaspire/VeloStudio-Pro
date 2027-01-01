@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -61,6 +62,8 @@ interface ExportModalProps {
   isExporting: boolean;
   progress: number; // 0..1
   statusText: string;
+  exportError?: string | null;
+  onClearExportError?: () => void;
   disablePreviewDuringRender: boolean;
   onToggleDisablePreviewDuringRender: (disabled: boolean) => void;
   onClose: () => void;
@@ -77,6 +80,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   isExporting,
   progress,
   statusText,
+  exportError,
+  onClearExportError,
   disablePreviewDuringRender,
   onToggleDisablePreviewDuringRender,
   onClose,
@@ -94,12 +99,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [loadingGpu, setLoadingGpu] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [ffmpegInstallMsg, setFfmpegInstallMsg] = useState<string | null>(null);
+  const [copiedError, setCopiedError] = useState(false);
 
   const fetchGpuStatus = async (refresh = false) => {
     setLoadingGpu(true);
     try {
       const resp = await fetch(`/api/gpu-encoders${refresh ? '?refresh=1' : ''}`);
-      if (resp.ok) {
+      const ct = resp.headers.get('content-type') || '';
+      if (resp.ok && ct.includes('application/json')) {
         const data = (await resp.json()) as GpuEncoderStatus;
         setGpuInfo(data);
       }
@@ -115,6 +122,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setFfmpegInstallMsg('Installing Gyan.FFmpeg via Windows winget (takes ~30–60s)…');
     try {
       const resp = await fetch('/api/install-local-ffmpeg', { method: 'POST' });
+      const ct = resp.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setFfmpegInstallMsg(
+          'Your local VeloStudio Pro server needs a restart to activate the latest update. Close VeloStudio Pro and its minimized command/terminal window, then relaunch from your Desktop shortcut.'
+        );
+        return;
+      }
       const data = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
         message?: string;
@@ -137,6 +151,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setFfmpegInstallMsg(null);
+    setCopiedError(false);
     void fetchGpuStatus(false);
   }, [open]);
 
@@ -522,6 +537,77 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </>
             )}
           </div>
+
+          {/* Persistent Render Error Box */}
+          {exportError && !isExporting && (
+            <div className="space-y-2.5 rounded-md border border-rose-500/50 bg-rose-950/40 p-3.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 text-rose-200 min-w-0">
+                  <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-rose-100">Render Failed</div>
+                    <p className="mt-0.5 break-words text-[11px] leading-relaxed text-rose-200/90">
+                      {exportError}
+                    </p>
+                  </div>
+                </div>
+                {onClearExportError && (
+                  <button
+                    type="button"
+                    onClick={onClearExportError}
+                    className="text-rose-300/70 hover:text-rose-100 shrink-0"
+                    title="Dismiss error"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(exportError).then(() => {
+                      setCopiedError(true);
+                      setTimeout(() => setCopiedError(false), 2000);
+                    });
+                  }}
+                  className="flex items-center gap-1 rounded border border-rose-400/35 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/60"
+                >
+                  {copiedError ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-400" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy Error
+                    </>
+                  )}
+                </button>
+                {effectiveEncoder !== 'browser' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStartExport({
+                        resolution,
+                        fps,
+                        mode,
+                        includeOutro,
+                        includeAudio,
+                        encoder: 'browser',
+                        disablePreviewDuringRender,
+                      })
+                    }
+                    className="flex items-center gap-1 rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                  >
+                    <Download className="h-3 w-3" />
+                    Retry with Browser Fast (.webm)
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Export Progress */}
           {isExporting ? (

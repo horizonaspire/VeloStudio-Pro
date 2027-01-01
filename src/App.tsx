@@ -359,6 +359,7 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState('Preparing compositor...');
+  const [exportError, setExportError] = useState<string | null>(null);
   const [disablePreviewDuringRender, setDisablePreviewDuringRender] = useState(true);
   const exportCancelRef = useRef(false);
   const activeRenderJobIdRef = useRef<string | null>(null);
@@ -5446,6 +5447,7 @@ export default function App() {
 
   const handleStartExport = async (opts: ExportOptions) => {
     setIsPlaying(false);
+    setExportError(null);
     setDisablePreviewDuringRender(opts.disablePreviewDuringRender);
     setIsExporting(true);
     setExportProgress(0);
@@ -5694,6 +5696,7 @@ export default function App() {
       let encoderLabel = 'CFR H.264 MP4';
       let canUseServerRender = false;
 
+      let serverStartFailure: string | null = null;
       try {
         const bitrateMbps =
           opts.resolution === '4k' ? 35 : opts.fps === 60 ? 22 : 16;
@@ -5709,7 +5712,8 @@ export default function App() {
             fileName: `${baseFileName}.mp4`,
           }),
         });
-        if (startResp.ok) {
+        const startCt = startResp.headers.get('content-type') || '';
+        if (startResp.ok && startCt.includes('application/json')) {
           const started = (await startResp.json()) as {
             jobId: string;
             encoderLabel: string;
@@ -5721,9 +5725,30 @@ export default function App() {
             ? `${started.encoderLabel} · ${started.gpuName}`
             : started.encoderLabel;
           canUseServerRender = true;
+        } else if (!startResp.ok && startCt.includes('application/json')) {
+          const errBody = (await startResp.json().catch(() => ({}))) as { error?: string };
+          serverStartFailure =
+            errBody.error || `Server encoder could not start (HTTP ${startResp.status}).`;
+        } else if (!startCt.includes('application/json') && opts.encoder !== 'auto') {
+          serverStartFailure =
+            'Local render server did not respond with JSON. If you just pulled an update, close VeloStudio Pro and its minimized terminal window, then relaunch.';
         }
-      } catch {
+      } catch (startErr) {
+        if (opts.encoder !== 'auto') {
+          serverStartFailure =
+            startErr instanceof Error
+              ? `Could not reach local render server: ${startErr.message}`
+              : 'Could not reach local render server.';
+        }
         canUseServerRender = false;
+      }
+
+      if (serverStartFailure) {
+        setExportError(serverStartFailure);
+        notify(`Render failed: ${serverStartFailure}`);
+        setIsExporting(false);
+        setExportProgress(0);
+        return;
       }
 
       if (canUseServerRender && jobId) {
@@ -5742,30 +5767,33 @@ export default function App() {
             if (!a.paused) a.pause();
           });
 
-          // Pre-render sample-accurate offline mixed audio WAV in background before finalizing
-          let audioUploadPromise: Promise<void> | null = null;
-          if (shouldMuxAudio) {
-            const capturedJobId = jobId;
-            setExportStatus(`Mixing sample-accurate soundtrack (${encoderLabel})...`);
-            audioUploadPromise = (async () => {
+          // Step 1/2: Mix & upload sample-accurate soundtrack BEFORE frame loop so WAV buffers are freed before 6,000+ frame encodes
+          if (shouldMuxAudio && !exportCancelRef.current) {
+            setExportStatus(`Step 1/2: Mixing sample-accurate soundtrack (${encoderLabel})...`);
+            setExportProgress(0.02);
+            try {
               const wavBlob = await renderTimelineAudioToWav(project, totalDurationSec, {
                 includeIntro: opts.mode === 'composited' && Boolean(project.introSlate?.enabled),
                 includeMvr: opts.mode === 'composited' && Boolean(project.mvrCard?.enabled),
                 includeOutro: opts.includeOutro && opts.mode === 'composited',
               });
               if (wavBlob && !exportCancelRef.current) {
-                await fetch(`/api/render-export/${capturedJobId}/audio`, {
+                setExportStatus(`Step 1/2: Uploading mixed soundtrack (${(wavBlob.size / (1024 * 1024)).toFixed(1)} MB)...`);
+                setExportProgress(0.04);
+                await fetch(`/api/render-export/${jobId}/audio`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'audio/wav' },
                   body: wavBlob,
                 });
               }
-            })().catch(() => {
+            } catch {
               // Non-fatal: continue video render even if audio mix couldn't decode an unsupported track
-            });
+            }
           }
 
-          setExportStatus(`Encoding ${w}×${h} @ ${opts.fps}fps CFR (${encoderLabel})...`);
+          if (!exportCancelRef.current) {
+            setExportStatus(`Step 2/2: Encoding ${w}×${h} @ ${opts.fps}fps CFR (${encoderLabel})...`);
+          }
 
           const BATCH_SIZE = opts.resolution === '4k' ? 4 : 8;
           let frameBatch: Uint8Array[] = [];
@@ -5778,19 +5806,56 @@ export default function App() {
             const prevUpload = inFlightUpload;
             inFlightUpload = prevUpload.then(async () => {
               if (exportCancelRef.current) return;
-              const r = await fetch(`/api/render-export/${targetJobId}/frames`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: new Blob([packed.buffer as ArrayBuffer], {
-                  type: 'application/octet-stream',
-                }),
+              const bodyBlob = new Blob([packed.buffer as ArrayBuffer], {
+                type: 'application/octet-stream',
               });
-              if (!r.ok) {
-                const errJson = await r.json().catch(() => ({}));
-                throw new Error(errJson.error || `Frame encode error (HTTP ${r.status})`);
+              let lastErr: Error | null = null;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                  const r = await fetch(`/api/render-export/${targetJobId}/frames`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/octet-stream' },
+                    body: bodyBlob,
+                  });
+                  if (r.ok) return;
+                  const ct = r.headers.get('content-type') || '';
+                  const errJson = ct.includes('application/json')
+                    ? await r.json().catch(() => ({}))
+                    : {};
+                  const msg =
+                    (errJson as { error?: string }).error ||
+                    `Frame encode error (HTTP ${r.status})`;
+                  // Only retry transient 502/503; fatal FFmpeg/404 errors should surface immediately
+                  if ((r.status === 502 || r.status === 503) && attempt === 0) {
+                    lastErr = new Error(msg);
+                    await new Promise((res) => setTimeout(res, 350));
+                    continue;
+                  }
+                  throw new Error(msg);
+                } catch (fetchErr) {
+                  lastErr =
+                    fetchErr instanceof Error
+                      ? fetchErr
+                      : new Error('Network error sending rendered frames.');
+                  const isNetworkRetryable =
+                    attempt === 0 &&
+                    (lastErr.message.includes('Failed to fetch') ||
+                      lastErr.message.includes('NetworkError') ||
+                      lastErr.message.includes('502') ||
+                      lastErr.message.includes('503'));
+                  if (isNetworkRetryable) {
+                    await new Promise((res) => setTimeout(res, 350));
+                    continue;
+                  }
+                  throw lastErr;
+                }
               }
+              if (lastErr) throw lastErr;
             });
           };
+
+          const progressStart = shouldMuxAudio ? 0.05 : 0;
+          const progressSpan = 0.94 - progressStart;
 
           for (let f = 0; f < totalFrames; f++) {
             if (exportCancelRef.current) break;
@@ -5870,7 +5935,7 @@ export default function App() {
 
             // Update progress UI smoothly (up to 94% during frame render; final 6% is MP4 mux/finalize)
             if (f % 2 === 0 || f === totalFrames - 1) {
-              setExportProgress(((f + 1) / totalFrames) * 0.94);
+              setExportProgress(progressStart + ((f + 1) / totalFrames) * progressSpan);
               setExportStatus(
                 `Frame ${f + 1}/${totalFrames} · ${w}×${h} @ ${opts.fps}fps CFR (${encoderLabel})`
               );
@@ -5888,21 +5953,21 @@ export default function App() {
             }
             await inFlightUpload;
 
-            if (audioUploadPromise) {
-              setExportStatus('Finalizing soundtrack mix & muxing into CFR MP4...');
-              setExportProgress(0.96);
-              await audioUploadPromise;
-            } else {
-              setExportStatus('Finalizing Constant Frame Rate MP4...');
-              setExportProgress(0.97);
-            }
+            setExportStatus(
+              shouldMuxAudio
+                ? 'Muxing soundtrack & finalizing Constant Frame Rate MP4...'
+                : 'Finalizing Constant Frame Rate MP4...'
+            );
+            setExportProgress(0.97);
 
             const finResp = await fetch(`/api/render-export/${jobId}/finish`, {
               method: 'POST',
             });
             if (!finResp.ok) {
               const errData = await finResp.json().catch(() => ({}));
-              throw new Error(errData.error || 'Could not finalize rendered MP4.');
+              throw new Error(
+                (errData as { error?: string }).error || 'Could not finalize rendered MP4.'
+              );
             }
             const finData = (await finResp.json()) as {
               downloadUrl: string;
@@ -5930,11 +5995,12 @@ export default function App() {
           if (jobId) {
             await fetch(`/api/render-export/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
           }
-          notify(
+          const errMsg =
             err instanceof Error
-              ? `Render failed: ${err.message}`
-              : 'Render failed unexpectedly.'
-          );
+              ? err.message
+              : 'Render failed unexpectedly.';
+          setExportError(errMsg);
+          notify(`Render failed: ${errMsg}`);
         } finally {
           activeRenderJobIdRef.current = null;
           setIsExporting(false);
@@ -5946,7 +6012,9 @@ export default function App() {
 
     // ============ PATH B: BROWSER DIRECT CAPTURE (Transparent Alpha VP9 WebM or Browser Fallback) ============
     if (typeof MediaRecorder === 'undefined') {
-      notify('MediaRecorder is unavailable in this browser. Try Chrome or Edge on desktop.');
+      const msg = 'MediaRecorder is unavailable in this browser. Try Chrome or Edge on desktop.';
+      setExportError(msg);
+      notify(msg);
       setIsExporting(false);
       return;
     }
@@ -7375,9 +7443,14 @@ export default function App() {
         isExporting={isExporting}
         progress={exportProgress}
         statusText={exportStatus}
+        exportError={exportError}
+        onClearExportError={() => setExportError(null)}
         disablePreviewDuringRender={disablePreviewDuringRender}
         onToggleDisablePreviewDuringRender={setDisablePreviewDuringRender}
-        onClose={() => setExportModalOpen(false)}
+        onClose={() => {
+          setExportError(null);
+          setExportModalOpen(false);
+        }}
         onStartExport={handleStartExport}
         onCancelExport={() => {
           exportCancelRef.current = true;

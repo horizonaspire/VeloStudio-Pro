@@ -958,6 +958,7 @@ async function startServer() {
           : 'Already up to date with GitHub'
       );
 
+      let serverChanged = false;
       if (updated && beforeSha && afterGit.commitSha) {
         const diffRes = await runSafeProcess(
           'git',
@@ -966,6 +967,7 @@ async function startServer() {
           10000
         );
         const changedFiles = diffRes.stdout.split('\n').map((s) => s.trim());
+        serverChanged = changedFiles.includes('server.ts');
         const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
         if (changedFiles.includes('package.json') || changedFiles.includes('package-lock.json')) {
@@ -1000,6 +1002,10 @@ async function startServer() {
         }
       }
 
+      if (serverChanged) {
+        steps.push('Backend server updated — close & relaunch VeloStudio Pro to activate new GPU/render engine');
+      }
+
       res.json({
         ok: true,
         updated,
@@ -1009,7 +1015,7 @@ async function startServer() {
         shortSha: afterGit.shortSha,
         commitMessage: afterGit.commitMessage,
         steps,
-        requiresRestart: updated && process.env.NODE_ENV === 'production',
+        requiresRestart: updated && (serverChanged || process.env.NODE_ENV === 'production'),
       });
     } catch (err) {
       res.status(500).json({
@@ -1407,10 +1413,30 @@ async function startServer() {
     finished: boolean;
     cancelled: boolean;
     createdAt: number;
+    lastActivityAt: number;
   }
 
   const renderExportSessions = new Map<string, RenderExportSession>();
   const completedExportFiles = new Map<string, { path: string; fileName: string; createdAt: number }>();
+
+  function pruneStaleRenderSessions() {
+    const staleCutoff = Date.now() - 3 * 60 * 1000;
+    for (const [id, sess] of renderExportSessions.entries()) {
+      if (sess.lastActivityAt < staleCutoff || sess.proc.exitCode !== null) {
+        sess.cancelled = true;
+        try {
+          sess.proc.stdin?.destroy();
+          sess.proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        renderExportSessions.delete(id);
+        fs.unlink(sess.videoOnlyPath, () => {});
+        if (sess.audioPath) fs.unlink(sess.audioPath, () => {});
+        fs.unlink(sess.finalPath, () => {});
+      }
+    }
+  }
 
   app.get('/api/gpu-encoders', async (req, res) => {
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -1491,6 +1517,7 @@ async function startServer() {
 
   app.post('/api/render-export/start', express.json({ limit: '1mb' }), async (req, res) => {
     pruneOldExportFiles();
+    pruneStaleRenderSessions();
 
     // Limit concurrent active renders to protect RAM/GPU
     if (renderExportSessions.size >= 2) {
@@ -1544,147 +1571,188 @@ async function startServer() {
     const videoOnlyPath = resolveConfinedExportPath(`render_${jobId}_video.mp4`);
     const finalPath = resolveConfinedExportPath(`render_${jobId}_final.mp4`);
 
-    let codecArgs: string[];
-    let targetPixFmt = 'yuv420p';
-    if (chosen.id === 'h264_nvenc') {
-      // Maxwell-safe flags (-bf 0, -preset medium) work across GTX 960M through RTX 50-series
-      codecArgs = [
-        '-c:v',
-        'h264_nvenc',
-        '-preset',
-        'medium',
-        '-rc',
-        'vbr',
-        '-cq',
-        '19',
-        '-bf',
-        '0',
-        '-b:v',
-        `${bitrateMbps}M`,
-        '-maxrate',
-        `${Math.round(bitrateMbps * 1.5)}M`,
-        '-bufsize',
-        `${bitrateMbps * 2}M`,
-        '-profile:v',
-        'high',
+    const buildFfmpegArgs = (cap: EncoderCapability): string[] => {
+      let codecArgs: string[];
+      let targetPixFmt = 'yuv420p';
+      if (cap.id === 'h264_nvenc') {
+        codecArgs = [
+          '-c:v',
+          'h264_nvenc',
+          '-preset',
+          'medium',
+          '-rc',
+          'vbr',
+          '-cq',
+          '19',
+          '-bf',
+          '0',
+          '-b:v',
+          `${bitrateMbps}M`,
+          '-maxrate',
+          `${Math.round(bitrateMbps * 1.5)}M`,
+          '-bufsize',
+          `${bitrateMbps * 2}M`,
+          '-profile:v',
+          'high',
+        ];
+      } else if (cap.id === 'h264_amf') {
+        targetPixFmt = 'nv12';
+        codecArgs = [
+          '-c:v',
+          'h264_amf',
+          '-quality',
+          'balanced',
+          '-b:v',
+          `${bitrateMbps}M`,
+          '-maxrate',
+          `${Math.round(bitrateMbps * 1.5)}M`,
+        ];
+      } else if (cap.id === 'h264_qsv') {
+        targetPixFmt = 'nv12';
+        codecArgs = [
+          '-c:v',
+          'h264_qsv',
+          '-preset',
+          'medium',
+          '-b:v',
+          `${bitrateMbps}M`,
+        ];
+      } else if (cap.id === 'h264_mf') {
+        targetPixFmt = 'nv12';
+        codecArgs = [
+          '-c:v',
+          'h264_mf',
+          '-hw_encoding',
+          'true',
+          '-rate_control',
+          'cbr',
+          '-b:v',
+          `${bitrateMbps}M`,
+        ];
+      } else if (cap.id === 'h264_videotoolbox') {
+        codecArgs = [
+          '-c:v',
+          'h264_videotoolbox',
+          '-b:v',
+          `${bitrateMbps}M`,
+        ];
+      } else {
+        codecArgs = [
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '18',
+          '-profile:v',
+          'high',
+          '-maxrate',
+          `${Math.round(bitrateMbps * 1.5)}M`,
+          '-bufsize',
+          `${bitrateMbps * 2}M`,
+        ];
+      }
+
+      // Omit legacy -vsync (removed in FFmpeg 8.0); -framerate + -r guarantees exact CFR across FFmpeg 4.x–8.x
+      return [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        '-framerate',
+        String(fps),
+        '-i',
+        'pipe:0',
+        '-vf',
+        `scale=${width}:${height}:flags=fast_bilinear,format=${targetPixFmt}`,
+        ...codecArgs,
+        '-pix_fmt',
+        targetPixFmt,
+        '-r',
+        String(fps),
+        '-g',
+        String(fps * 2),
+        '-movflags',
+        '+faststart',
+        videoOnlyPath,
       ];
-    } else if (chosen.id === 'h264_amf') {
-      targetPixFmt = 'nv12';
-      codecArgs = [
-        '-c:v',
-        'h264_amf',
-        '-quality',
-        'balanced',
-        '-b:v',
-        `${bitrateMbps}M`,
-        '-maxrate',
-        `${Math.round(bitrateMbps * 1.5)}M`,
-      ];
-    } else if (chosen.id === 'h264_qsv') {
-      targetPixFmt = 'nv12';
-      codecArgs = [
-        '-c:v',
-        'h264_qsv',
-        '-preset',
-        'medium',
-        '-b:v',
-        `${bitrateMbps}M`,
-      ];
-    } else if (chosen.id === 'h264_mf') {
-      targetPixFmt = 'nv12';
-      codecArgs = [
-        '-c:v',
-        'h264_mf',
-        '-hw_encoding',
-        'true',
-        '-rate_control',
-        'cbr',
-        '-b:v',
-        `${bitrateMbps}M`,
-      ];
-    } else if (chosen.id === 'h264_videotoolbox') {
-      codecArgs = [
-        '-c:v',
-        'h264_videotoolbox',
-        '-b:v',
-        `${bitrateMbps}M`,
-      ];
-    } else {
-      codecArgs = [
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '18',
-        '-profile:v',
-        'high',
-        '-maxrate',
-        `${Math.round(bitrateMbps * 1.5)}M`,
-        '-bufsize',
-        `${bitrateMbps * 2}M`,
-      ];
+    };
+
+    const spawnRenderEncoder = (cap: EncoderCapability) => {
+      const proc = spawn(cap.ffmpegBin, buildFfmpegArgs(cap), {
+        stdio: ['pipe', 'ignore', 'pipe'],
+        windowsHide: true,
+      });
+      // Prevent unhandled EPIPE error crashes if FFmpeg closes stdin early
+      proc.stdin?.on('error', () => {});
+      let spawnErr = '';
+      const exitPromise = new Promise<number | null>((resolve) => {
+        proc.on('error', (e) => {
+          spawnErr = e.message;
+          resolve(-1);
+        });
+        proc.on('close', (code) => resolve(code));
+      });
+      let stderrTail = '';
+      proc.stderr?.on('data', (d) => {
+        stderrTail = (stderrTail + d.toString()).slice(-4000);
+      });
+      return { proc, exitPromise, getStderr: () => (stderrTail || spawnErr).trim() };
+    };
+
+    let activeCap = chosen;
+    let launched = spawnRenderEncoder(activeCap);
+
+    // Brief 120ms health check: if hardware encoder immediately rejects flags on startup, seamlessly fall back to libx264
+    await new Promise((r) => setTimeout(r, 120));
+    if (launched.proc.exitCode !== null && activeCap.id !== 'libx264') {
+      const cpuFallback: EncoderCapability = report.availableEncoders.find(
+        (e) => e.id === 'libx264'
+      ) || {
+        id: 'libx264',
+        label: 'CPU H.264 (libx264 CFR)',
+        vendor: 'cpu',
+        hardware: false,
+        ffmpegBin: STATIC_FFMPEG_BIN,
+      };
+      activeCap = cpuFallback;
+      launched = spawnRenderEncoder(activeCap);
+      await new Promise((r) => setTimeout(r, 120));
     }
 
-    const ffmpegArgs = [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-f',
-      'image2pipe',
-      '-vcodec',
-      'mjpeg',
-      '-framerate',
-      String(fps),
-      '-i',
-      'pipe:0',
-      '-vf',
-      `scale=${width}:${height}:flags=lanczos,format=${targetPixFmt}`,
-      ...codecArgs,
-      '-pix_fmt',
-      targetPixFmt,
-      '-vsync',
-      'cfr',
-      '-r',
-      String(fps),
-      '-g',
-      String(fps * 2),
-      '-movflags',
-      '+faststart',
-      videoOnlyPath,
-    ];
+    if (launched.proc.exitCode !== null) {
+      res.status(500).json({
+        error: `FFmpeg failed to start (${activeCap.label}): ${launched.getStderr() || `exit code ${launched.proc.exitCode}`}`,
+      });
+      return;
+    }
 
-    const proc = spawn(chosen.ffmpegBin, ffmpegArgs, {
-      stdio: ['pipe', 'ignore', 'pipe'],
-      windowsHide: true,
-    });
-
-    const exitPromise = new Promise<number | null>((resolve) => {
-      proc.on('error', () => resolve(-1));
-      proc.on('close', (code) => resolve(code));
-    });
-
+    const nowTs = Date.now();
     const session: RenderExportSession = {
       jobId,
-      proc,
+      proc: launched.proc,
       videoOnlyPath,
       audioPath: null,
       finalPath,
       fileName,
-      ffmpegBin: chosen.ffmpegBin,
-      encoderUsed: chosen.id,
-      encoderLabel: chosen.label,
+      ffmpegBin: activeCap.ffmpegBin,
+      encoderUsed: activeCap.id,
+      encoderLabel: activeCap.label,
       fps,
       frameCount: 0,
-      stderrTail: '',
-      exitPromise,
+      stderrTail: launched.getStderr(),
+      exitPromise: launched.exitPromise,
       finished: false,
       cancelled: false,
-      createdAt: Date.now(),
+      createdAt: nowTs,
+      lastActivityAt: nowTs,
     };
 
-    proc.stderr?.on('data', (d) => {
+    launched.proc.stderr?.on('data', (d) => {
       session.stderrTail = (session.stderrTail + d.toString()).slice(-4000);
     });
 
@@ -1693,9 +1761,9 @@ async function startServer() {
     res.json({
       ok: true,
       jobId,
-      encoderUsed: chosen.id,
-      encoderLabel: chosen.label,
-      hardware: chosen.hardware,
+      encoderUsed: activeCap.id,
+      encoderLabel: activeCap.label,
+      hardware: activeCap.hardware,
       gpuName: report.gpuName,
       width,
       height,
@@ -1772,13 +1840,13 @@ async function startServer() {
           }
         }
 
+        session.lastActivityAt = Date.now();
         res.json({ ok: true, batchFrames: writtenInBatch, totalFrames: session.frameCount });
       } catch (err) {
+        const ffmpegDetail = session.stderrTail.trim().slice(-300);
+        const msg = err instanceof Error ? err.message : 'Frame encode write failed.';
         res.status(500).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : `Frame encode write failed: ${session.stderrTail.slice(-250)}`,
+          error: ffmpegDetail ? `${msg} — FFmpeg: ${ffmpegDetail}` : msg,
         });
       }
     }
