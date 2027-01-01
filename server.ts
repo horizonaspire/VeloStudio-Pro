@@ -62,7 +62,8 @@ function pruneOldCacheFiles() {
 
 async function runFfmpegTranscode(
   inputPath: string,
-  outputPath: string
+  outputPath: string,
+  onProgress?: (pct: number) => void
 ): Promise<{ durationSec: number }> {
   await acquireServerFfmpegSlot();
   try {
@@ -110,21 +111,47 @@ async function runFfmpegTranscode(
       ];
 
       const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      let stderr = '';
+      let stderrTail = '';
+      let parsedDurationSec = 0;
+      let lastReportedPct = -1;
+
       proc.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
+        const text = chunk.toString();
+        stderrTail = (stderrTail + text).slice(-6000);
+
+        if (parsedDurationSec === 0) {
+          const dm = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (dm) {
+            parsedDurationSec =
+              parseInt(dm[1], 10) * 3600 + parseInt(dm[2], 10) * 60 + parseFloat(dm[3]);
+          }
+        }
+
+        if (parsedDurationSec > 0 && onProgress) {
+          const tm = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (tm) {
+            const curSec =
+              parseInt(tm[1], 10) * 3600 + parseInt(tm[2], 10) * 60 + parseFloat(tm[3]);
+            const pct = Math.max(1, Math.min(99, Math.round((curSec / parsedDurationSec) * 100)));
+            if (pct !== lastReportedPct) {
+              lastReportedPct = pct;
+              onProgress(pct);
+            }
+          }
+        }
       });
       proc.on('error', (err) => reject(err));
       proc.on('close', (code) => {
         if (code !== 0) {
-          reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderr.slice(-400)}`));
+          reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderrTail.slice(-400)}`));
           return;
         }
-        // Parse duration from stderr if present
-        let durationSec = 0;
-        const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-        if (m) {
-          durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+        let durationSec = parsedDurationSec;
+        if (durationSec === 0) {
+          const m = stderrTail.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (m) {
+            durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+          }
         }
         resolve({ durationSec });
       });
@@ -576,11 +603,30 @@ async function startServer() {
     }
   });
 
-  // Chunked upload session tracker for large 4K MOV/HEVC files (> 32 MB Cloud Run limit)
+  // Chunked upload session & async background transcode tracker for large 4K MOV/HEVC files
   const chunkUploads = new Map<string, { inputPath: string; outputPath: string; createdAt: number }>();
+  type TranscodeJobState = {
+    jobId: string;
+    status: 'queued' | 'converting' | 'done' | 'error';
+    progressPct: number;
+    message: string;
+    url?: string;
+    durationSec?: number;
+    error?: string;
+    updatedAt: number;
+  };
+  const transcodeJobs = new Map<string, TranscodeJobState>();
+
+  function pruneOldTranscodeJobs() {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [id, job] of transcodeJobs.entries()) {
+      if (job.updatedAt < cutoff) transcodeJobs.delete(id);
+    }
+  }
 
   app.post('/api/transcode-upload/init', express.json({ limit: '1mb' }), (req, res) => {
     pruneOldCacheFiles();
+    pruneOldTranscodeJobs();
     const rawName = typeof req.body?.filename === 'string' ? req.body.filename : 'ride_video.mp4';
     const safeExt = path.extname(rawName).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
     const jobId = crypto.randomBytes(10).toString('hex');
@@ -633,10 +679,17 @@ async function startServer() {
     });
   });
 
-  app.post('/api/transcode-upload/finish/:jobId', express.json({ limit: '1mb' }), async (req, res) => {
+  // Non-blocking finish endpoint: starts FFmpeg in background and returns immediately (prevents 60s HTTP timeout / Failed to fetch)
+  app.post('/api/transcode-upload/finish/:jobId', express.json({ limit: '1mb' }), (req, res) => {
     const jobId = String(req.params.jobId || '');
     if (!/^[a-f0-9]{20}$/.test(jobId)) {
       res.status(400).json({ error: 'Invalid upload job ID.' });
+      return;
+    }
+    // If finish is retried after network blip, return existing job state cleanly
+    const existing = transcodeJobs.get(jobId);
+    if (existing) {
+      res.status(202).json(existing);
       return;
     }
     const session = chunkUploads.get(jobId);
@@ -645,29 +698,78 @@ async function startServer() {
       res.status(404).json({ error: 'Upload session not found.' });
       return;
     }
+    let stat: fs.Stats;
     try {
-      const stat = fs.statSync(session.inputPath);
-      if (stat.size < 1024) {
-        fs.unlink(session.inputPath, () => {});
-        res.status(400).json({ error: 'Uploaded video file is empty or too small.' });
-        return;
-      }
-      const { durationSec } = await runFfmpegTranscode(session.inputPath, session.outputPath);
-      fs.unlink(session.inputPath, () => {});
-      res.json({
-        id: jobId,
-        url: `/api/preview-media/${jobId}.mp4`,
-        durationSec,
-      });
-    } catch (err) {
-      fs.unlink(session.inputPath, () => {});
-      fs.unlink(session.outputPath, () => {});
-      if (!res.headersSent) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Failed to transcode video format.',
-        });
-      }
+      stat = fs.statSync(session.inputPath);
+    } catch {
+      res.status(404).json({ error: 'Uploaded video file could not be read.' });
+      return;
     }
+    if (stat.size < 1024) {
+      fs.unlink(session.inputPath, () => {});
+      res.status(400).json({ error: 'Uploaded video file is empty or too small.' });
+      return;
+    }
+
+    const job: TranscodeJobState = {
+      jobId,
+      status: 'queued',
+      progressPct: 0,
+      message: 'Queued for H.264 conversion…',
+      updatedAt: Date.now(),
+    };
+    transcodeJobs.set(jobId, job);
+
+    // Run FFmpeg asynchronously so HTTP requests never hang or time out
+    void (async () => {
+      try {
+        job.status = 'converting';
+        job.message = 'Converting MOV/HEVC → H.264 MP4…';
+        job.updatedAt = Date.now();
+
+        const { durationSec } = await runFfmpegTranscode(
+          session.inputPath,
+          session.outputPath,
+          (pct) => {
+            job.status = 'converting';
+            job.progressPct = pct;
+            job.message = `Converting MOV/HEVC → H.264 MP4 (${pct}%)…`;
+            job.updatedAt = Date.now();
+          }
+        );
+
+        fs.unlink(session.inputPath, () => {});
+        job.status = 'done';
+        job.progressPct = 100;
+        job.message = 'Conversion complete';
+        job.url = `/api/preview-media/${jobId}.mp4`;
+        job.durationSec = durationSec;
+        job.updatedAt = Date.now();
+      } catch (err) {
+        fs.unlink(session.inputPath, () => {});
+        fs.unlink(session.outputPath, () => {});
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Failed to transcode video format.';
+        job.message = job.error;
+        job.updatedAt = Date.now();
+      }
+    })();
+
+    res.status(202).json(job);
+  });
+
+  app.get('/api/transcode-upload/status/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{20}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid upload job ID.' });
+      return;
+    }
+    const job = transcodeJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Conversion job expired or server restarted.' });
+      return;
+    }
+    res.json(job);
   });
 
   // Stream raw uploaded video file to disk & transcode to universal browser-ready H.264 MP4
@@ -907,9 +1009,12 @@ export class ErrorOverlay extends HTMLElement {}
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`VeloStudio Pro server running on http://localhost:${PORT}`);
   });
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 120000;
 }
 
 startServer().catch((err) => {
