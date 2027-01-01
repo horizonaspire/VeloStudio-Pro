@@ -26,13 +26,14 @@ type HardwareEncoderId =
   | 'h264_nvenc'
   | 'h264_amf'
   | 'h264_qsv'
+  | 'h264_mf'
   | 'h264_videotoolbox'
   | 'libx264';
 
 interface EncoderCapability {
   id: HardwareEncoderId;
   label: string;
-  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'cpu';
+  vendor: 'nvidia' | 'amd' | 'intel' | 'windows' | 'apple' | 'cpu';
   hardware: boolean;
   ffmpegBin: string;
 }
@@ -43,6 +44,9 @@ interface GpuEncoderReport {
   platform: string;
   nvencReady: boolean;
   hardwareReady: boolean;
+  hasSystemFfmpeg: boolean;
+  ffmpegVersion: string | null;
+  nvencDiagnostic: string | null;
   activeEncoder: HardwareEncoderId;
   activeEncoderLabel: string;
   ffmpegBin: string;
@@ -57,19 +61,45 @@ function collectCandidateFfmpegBins(): string[] {
     if (!candidates.includes(p)) candidates.push(p);
   };
 
-  // Prefer system FFmpeg first because Windows/Linux system builds (Gyan.FFmpeg / distro) include NVENC/AMF/QSV
+  // Prefer system FFmpeg first because Windows/Linux system builds (Gyan.FFmpeg / distro) include NVENC/AMF/QSV/MF
   add('ffmpeg');
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || '';
+    const userProfile = process.env.USERPROFILE || '';
     const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
     const winPaths = [
       path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
       'C:\\ffmpeg\\bin\\ffmpeg.exe',
       path.join(programFiles, 'ffmpeg', 'bin', 'ffmpeg.exe'),
+      'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
+      path.join(userProfile, 'scoop', 'shims', 'ffmpeg.exe'),
       path.join(localAppData, 'VeloStudioPro', 'ffmpeg', 'bin', 'ffmpeg.exe'),
     ];
     for (const wp of winPaths) {
       if (fs.existsSync(wp)) add(wp);
+    }
+
+    // Also scan WinGet Packages directory directly so freshly installed Gyan.FFmpeg is detected immediately without restarting Node
+    try {
+      const wingetPkgs = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+      if (fs.existsSync(wingetPkgs)) {
+        for (const pkgDir of fs.readdirSync(wingetPkgs)) {
+          if (!/ffmpeg/i.test(pkgDir)) continue;
+          const pkgRoot = path.join(wingetPkgs, pkgDir);
+          const directBin = path.join(pkgRoot, 'bin', 'ffmpeg.exe');
+          if (fs.existsSync(directBin)) add(directBin);
+          try {
+            for (const sub of fs.readdirSync(pkgRoot)) {
+              const nestedBin = path.join(pkgRoot, sub, 'bin', 'ffmpeg.exe');
+              if (fs.existsSync(nestedBin)) add(nestedBin);
+            }
+          } catch {
+            // ignore unreadable subdir
+          }
+        }
+      }
+    } catch {
+      // ignore WinGet scan errors
     }
   }
   add(STATIC_FFMPEG_BIN);
@@ -145,7 +175,19 @@ async function detectNvidiaGpuInfo(): Promise<{ gpuName: string | null; driverVe
   };
 }
 
-async function smokeTestEncoder(bin: string, encoder: HardwareEncoderId): Promise<boolean> {
+async function smokeTestEncoder(
+  bin: string,
+  encoder: HardwareEncoderId
+): Promise<{ ok: boolean; stderr: string }> {
+  // Use encoder-compatible pixel format and legacy/Maxwell-safe flags (e.g. GTX 960M requires -bf 0; QSV/AMF/MF require nv12)
+  const useNv12 = encoder === 'h264_qsv' || encoder === 'h264_amf' || encoder === 'h264_mf';
+  const extraArgs: string[] =
+    encoder === 'h264_nvenc'
+      ? ['-bf', '0', '-preset', 'fast']
+      : encoder === 'h264_mf'
+      ? ['-hw_encoding', 'true']
+      : [];
+
   const args = [
     '-hide_banner',
     '-loglevel',
@@ -157,15 +199,42 @@ async function smokeTestEncoder(bin: string, encoder: HardwareEncoderId): Promis
     '-frames:v',
     '1',
     '-pix_fmt',
-    'yuv420p',
+    useNv12 ? 'nv12' : 'yuv420p',
     '-c:v',
     encoder,
+    ...extraArgs,
     '-f',
     'null',
     '-',
   ];
-  const res = await runQuickProbe(bin, args, 4000);
-  return res.ok;
+  const res = await runQuickProbe(bin, args, 5000);
+  return { ok: res.ok, stderr: res.stderr.trim() };
+}
+
+function formatNvencDiagnostic(
+  rawErr: string,
+  gpuName: string | null,
+  driverVersion: string | null,
+  hasSystemFfmpeg: boolean
+): string {
+  const err = rawErr.replace(/\s+/g, ' ').trim();
+  if (/minimum required Nvidia driver|does not support the required nvenc API/i.test(err)) {
+    const reqMatch = err.match(/(\d{3}\.\d{1,2})\s+or\s+newer/i);
+    const reqVer = reqMatch ? reqMatch[1] : 'a newer version';
+    return `NVIDIA driver ${driverVersion || 'installed'} is older than this FFmpeg build's NVENC API (requires driver ${reqVer}+). Update your NVIDIA driver or use Windows GPU / Intel Quick Sync if available.`;
+  }
+  if (/No NVENC capable devices found|Cannot load nvcuda|nvEncodeAPI/i.test(err)) {
+    return `${gpuName || 'NVIDIA GPU'} did not expose NVENC to FFmpeg (driver ${driverVersion || 'unknown'}). Update your NVIDIA Game Ready Driver or ensure the laptop GPU is active.`;
+  }
+  if (/Unknown encoder|Encoder .* not found/i.test(err)) {
+    return hasSystemFfmpeg
+      ? 'Installed FFmpeg binary was built without h264_nvenc support. Install full Gyan.FFmpeg to enable NVENC.'
+      : 'System FFmpeg with NVENC is not installed yet. Click "Install FFmpeg (GPU)" below or run winget install Gyan.FFmpeg.';
+  }
+  if (!hasSystemFfmpeg && !err) {
+    return 'System FFmpeg with NVENC is not installed yet. Click "Install FFmpeg (GPU)" below or run winget install Gyan.FFmpeg.';
+  }
+  return err ? `NVENC probe reported: ${err.slice(0, 220)}` : 'NVENC hardware encoder unavailable on current driver.';
 }
 
 let cachedGpuReport: GpuEncoderReport | null = null;
@@ -180,14 +249,25 @@ async function detectHardwareEncoders(forceRefresh = false): Promise<GpuEncoderR
     const bins = collectCandidateFfmpegBins();
 
     // Determine which candidate FFmpeg binaries actually exist and execute
-    const workingBins: string[] = [];
+    const workingBins: Array<{ bin: string; version: string | null; isSystem: boolean }> = [];
     for (const bin of bins) {
-      const check = await runQuickProbe(bin, ['-version'], 2000);
-      if (check.ok) workingBins.push(bin);
+      const check = await runQuickProbe(bin, ['-version'], 2500);
+      if (check.ok) {
+        const firstLine = (check.stdout || '').split(/\r?\n/)[0] || '';
+        const verMatch = firstLine.match(/ffmpeg version\s+([^\s]+)/i);
+        workingBins.push({
+          bin,
+          version: verMatch ? verMatch[1] : null,
+          isSystem: bin !== STATIC_FFMPEG_BIN,
+        });
+      }
     }
     if (workingBins.length === 0) {
-      workingBins.push(STATIC_FFMPEG_BIN);
+      workingBins.push({ bin: STATIC_FFMPEG_BIN, version: null, isSystem: false });
     }
+
+    const hasSystemFfmpeg = workingBins.some((b) => b.isSystem);
+    const primaryVersion = workingBins[0]?.version || null;
 
     const hwCandidates: Array<{
       id: HardwareEncoderId;
@@ -197,34 +277,37 @@ async function detectHardwareEncoders(forceRefresh = false): Promise<GpuEncoderR
       { id: 'h264_nvenc', label: 'NVIDIA NVENC (H.264 GPU)', vendor: 'nvidia' },
       { id: 'h264_amf', label: 'AMD AMF (H.264 GPU)', vendor: 'amd' },
       { id: 'h264_qsv', label: 'Intel Quick Sync (H.264 GPU)', vendor: 'intel' },
+      { id: 'h264_mf', label: 'Windows GPU Hardware (MediaFoundation)', vendor: 'windows' },
       { id: 'h264_videotoolbox', label: 'Apple VideoToolbox (H.264 GPU)', vendor: 'apple' },
     ];
 
     const available: EncoderCapability[] = [];
+    let lastNvencErr = '';
 
     for (const cand of hwCandidates) {
-      // Skip Apple VideoToolbox on non-macOS and AMD AMF on non-Windows/Linux
       if (cand.id === 'h264_videotoolbox' && process.platform !== 'darwin') continue;
+      if (cand.id === 'h264_mf' && process.platform !== 'win32') continue;
       if (cand.id === 'h264_amf' && process.platform === 'darwin') continue;
-      // On machines without nvidia-smi, skip NVENC smoke test if not Windows/Linux
       if (cand.id === 'h264_nvenc' && process.platform === 'darwin') continue;
 
-      for (const bin of workingBins) {
-        const works = await smokeTestEncoder(bin, cand.id);
-        if (works) {
+      for (const wb of workingBins) {
+        const result = await smokeTestEncoder(wb.bin, cand.id);
+        if (result.ok) {
           available.push({
             id: cand.id,
             label: cand.label,
             vendor: cand.vendor,
             hardware: true,
-            ffmpegBin: bin,
+            ffmpegBin: wb.bin,
           });
           break;
+        } else if (cand.id === 'h264_nvenc' && result.stderr && !lastNvencErr) {
+          lastNvencErr = result.stderr;
         }
       }
     }
 
-    const defaultCpuBin = workingBins[0] || STATIC_FFMPEG_BIN;
+    const defaultCpuBin = workingBins[0]?.bin || STATIC_FFMPEG_BIN;
     available.push({
       id: 'libx264',
       label: 'CPU H.264 (libx264 CFR)',
@@ -233,13 +316,27 @@ async function detectHardwareEncoders(forceRefresh = false): Promise<GpuEncoderR
       ffmpegBin: defaultCpuBin,
     });
 
+    const nvencReady = available.some((e) => e.id === 'h264_nvenc');
+    const nvencDiagnostic =
+      !nvencReady && nvidiaInfo.gpuName
+        ? formatNvencDiagnostic(
+            lastNvencErr,
+            nvidiaInfo.gpuName,
+            nvidiaInfo.driverVersion,
+            hasSystemFfmpeg
+          )
+        : null;
+
     const best = available[0];
     const report: GpuEncoderReport = {
       gpuName: nvidiaInfo.gpuName,
       driverVersion: nvidiaInfo.driverVersion,
       platform: process.platform,
-      nvencReady: available.some((e) => e.id === 'h264_nvenc'),
+      nvencReady,
       hardwareReady: available.some((e) => e.hardware),
+      hasSystemFfmpeg,
+      ffmpegVersion: primaryVersion,
+      nvencDiagnostic,
       activeEncoder: best.id,
       activeEncoderLabel: best.label,
       ffmpegBin: best.ffmpegBin,
@@ -385,7 +482,7 @@ async function runFfmpegTranscode(
         const scaleFilter =
           "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))':flags=lanczos,format=yuv420p";
         const videoCodecArgs = useNvenc
-          ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+          ? ['-c:v', 'h264_nvenc', '-preset', 'medium', '-rc', 'vbr', '-cq', '23', '-bf', '0', '-b:v', '0']
           : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-profile:v', 'high', '-level', '4.2'];
 
         const args = [
@@ -1325,6 +1422,73 @@ async function startServer() {
     });
   });
 
+  // Loopback-only 1-click local Windows FFmpeg installer (winget Gyan.FFmpeg) — no user input passed to process
+  let installingLocalFfmpeg = false;
+  app.post('/api/install-local-ffmpeg', async (req, res) => {
+    if (!isLoopbackLocalRequest(req)) {
+      res.status(403).json({
+        ok: false,
+        error: 'Local FFmpeg installation is only allowed when running on your local computer (localhost).',
+      });
+      return;
+    }
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        ok: false,
+        error: 'Automatic winget FFmpeg install is only supported on Windows. Install ffmpeg via Homebrew (macOS) or apt (Linux).',
+      });
+      return;
+    }
+    if (installingLocalFfmpeg) {
+      res.status(409).json({ ok: false, error: 'FFmpeg installation is already in progress…' });
+      return;
+    }
+
+    installingLocalFfmpeg = true;
+    try {
+      const wingetCheck = await runQuickProbe('winget', ['--version'], 4000);
+      if (!wingetCheck.ok) {
+        res.status(400).json({
+          ok: false,
+          error: 'Windows Package Manager (winget) was not found. Download FFmpeg from https://www.gyan.dev/ffmpeg/builds/ and extract to C:\\ffmpeg\\bin.',
+        });
+        return;
+      }
+
+      const installRes = await runQuickProbe(
+        'winget',
+        [
+          'install',
+          '-e',
+          '--id',
+          'Gyan.FFmpeg',
+          '--accept-source-agreements',
+          '--accept-package-agreements',
+        ],
+        180000
+      );
+
+      // Re-scan WinGet Packages & Links immediately so new FFmpeg activates without restarting server
+      const freshReport = await detectHardwareEncoders(true);
+      res.json({
+        ok: installRes.ok || freshReport.hasSystemFfmpeg,
+        message: freshReport.nvencReady
+          ? `FFmpeg installed and NVIDIA NVENC (${freshReport.gpuName || 'GPU'}) is now active!`
+          : freshReport.hardwareReady
+          ? `FFmpeg installed! Activated ${freshReport.activeEncoderLabel}.`
+          : freshReport.hasSystemFfmpeg
+          ? `System FFmpeg (${freshReport.ffmpegVersion || 'ready'}) detected. ${freshReport.nvencDiagnostic || ''}`
+          : installRes.stderr || 'winget finished — click Re-scan GPU or restart VeloStudio Pro.',
+        report: {
+          ...freshReport,
+          environment: 'local-computer',
+        },
+      });
+    } finally {
+      installingLocalFfmpeg = false;
+    }
+  });
+
   app.post('/api/render-export/start', express.json({ limit: '1mb' }), async (req, res) => {
     pruneOldExportFiles();
 
@@ -1381,18 +1545,20 @@ async function startServer() {
     const finalPath = resolveConfinedExportPath(`render_${jobId}_final.mp4`);
 
     let codecArgs: string[];
+    let targetPixFmt = 'yuv420p';
     if (chosen.id === 'h264_nvenc') {
+      // Maxwell-safe flags (-bf 0, -preset medium) work across GTX 960M through RTX 50-series
       codecArgs = [
         '-c:v',
         'h264_nvenc',
         '-preset',
-        'p4',
-        '-tune',
-        'hq',
+        'medium',
         '-rc',
         'vbr',
         '-cq',
         '19',
+        '-bf',
+        '0',
         '-b:v',
         `${bitrateMbps}M`,
         '-maxrate',
@@ -1403,6 +1569,7 @@ async function startServer() {
         'high',
       ];
     } else if (chosen.id === 'h264_amf') {
+      targetPixFmt = 'nv12';
       codecArgs = [
         '-c:v',
         'h264_amf',
@@ -1414,11 +1581,24 @@ async function startServer() {
         `${Math.round(bitrateMbps * 1.5)}M`,
       ];
     } else if (chosen.id === 'h264_qsv') {
+      targetPixFmt = 'nv12';
       codecArgs = [
         '-c:v',
         'h264_qsv',
         '-preset',
         'medium',
+        '-b:v',
+        `${bitrateMbps}M`,
+      ];
+    } else if (chosen.id === 'h264_mf') {
+      targetPixFmt = 'nv12';
+      codecArgs = [
+        '-c:v',
+        'h264_mf',
+        '-hw_encoding',
+        'true',
+        '-rate_control',
+        'cbr',
         '-b:v',
         `${bitrateMbps}M`,
       ];
@@ -1460,10 +1640,10 @@ async function startServer() {
       '-i',
       'pipe:0',
       '-vf',
-      `scale=${width}:${height}:flags=lanczos,format=yuv420p`,
+      `scale=${width}:${height}:flags=lanczos,format=${targetPixFmt}`,
       ...codecArgs,
       '-pix_fmt',
-      'yuv420p',
+      targetPixFmt,
       '-vsync',
       'cfr',
       '-r',

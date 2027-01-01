@@ -40,6 +40,9 @@ export interface GpuEncoderStatus {
   platform: string;
   nvencReady: boolean;
   hardwareReady: boolean;
+  hasSystemFfmpeg?: boolean;
+  ffmpegVersion?: string | null;
+  nvencDiagnostic?: string | null;
   activeEncoder: string;
   activeEncoderLabel: string;
   availableEncoders: Array<{
@@ -89,6 +92,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [encoder, setEncoder] = useState<ExportEncoderChoice>('auto');
   const [gpuInfo, setGpuInfo] = useState<GpuEncoderStatus | null>(null);
   const [loadingGpu, setLoadingGpu] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [ffmpegInstallMsg, setFfmpegInstallMsg] = useState<string | null>(null);
 
   const fetchGpuStatus = async (refresh = false) => {
     setLoadingGpu(true);
@@ -105,8 +110,33 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   };
 
+  const handleInstallLocalFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    setFfmpegInstallMsg('Installing Gyan.FFmpeg via Windows winget (takes ~30–60s)…');
+    try {
+      const resp = await fetch('/api/install-local-ffmpeg', { method: 'POST' });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        report?: GpuEncoderStatus;
+      };
+      if (data.report) {
+        setGpuInfo(data.report);
+      } else {
+        await fetchGpuStatus(true);
+      }
+      setFfmpegInstallMsg(data.message || data.error || 'FFmpeg check complete.');
+    } catch {
+      setFfmpegInstallMsg('Could not run automatic FFmpeg installer. Run winget install Gyan.FFmpeg in PowerShell.');
+    } finally {
+      setInstallingFfmpeg(false);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
+    setFfmpegInstallMsg(null);
     void fetchGpuStatus(false);
   }, [open]);
 
@@ -189,25 +219,53 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </>
                 )}
               </div>
-              <button
-                type="button"
-                disabled={loadingGpu || isExporting}
-                onClick={() => void fetchGpuStatus(true)}
-                className="flex items-center gap-1 rounded border border-white/10 bg-[#111317] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-white/25 hover:text-white disabled:opacity-50"
-                title="Re-scan local NVIDIA / GPU video encoders"
-              >
-                <RefreshCw className={`h-2.5 w-2.5 ${loadingGpu ? 'animate-spin' : ''}`} />
-                Re-scan GPU
-              </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {gpuInfo?.environment === 'local-computer' &&
+                    gpuInfo.platform === 'win32' &&
+                    !gpuInfo.hasSystemFfmpeg &&
+                    !gpuInfo.nvencReady && (
+                      <button
+                        type="button"
+                        disabled={installingFfmpeg || isExporting}
+                        onClick={() => void handleInstallLocalFfmpeg()}
+                        className="flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                      >
+                        {installingFfmpeg ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Download className="h-2.5 w-2.5" />
+                        )}
+                        {installingFfmpeg ? 'Installing…' : 'Install FFmpeg (GPU)'}
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    disabled={loadingGpu || installingFfmpeg || isExporting}
+                    onClick={() => void fetchGpuStatus(true)}
+                    className="flex items-center gap-1 rounded border border-white/10 bg-[#111317] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-white/25 hover:text-white disabled:opacity-50"
+                    title="Re-scan local NVIDIA / GPU video encoders"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${loadingGpu ? 'animate-spin' : ''}`} />
+                    Re-scan GPU
+                  </button>
+                </div>
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-              {gpuInfo?.nvencReady ? (
+              {ffmpegInstallMsg ? (
+                <span className="text-sky-200">{ffmpegInstallMsg}</span>
+              ) : gpuInfo?.nvencReady ? (
                 <span className="text-emerald-300/90">
                   Driver {gpuInfo.driverVersion || 'detected'} · Exporting constant-framerate H.264 MP4 directly on your NVIDIA GPU.
                 </span>
+              ) : gpuInfo?.hardwareReady ? (
+                <span className="text-sky-200/95">
+                  Hardware GPU active ({gpuInfo.activeEncoderLabel}).
+                  {gpuInfo.nvencDiagnostic ? ` (${gpuInfo.nvencDiagnostic})` : ''}
+                </span>
               ) : gpuInfo?.environment === 'local-computer' && gpuInfo.gpuName ? (
                 <span className="text-amber-300">
-                  NVIDIA GPU detected, but FFmpeg with NVENC is missing. Install system FFmpeg (run our v4 Installer or <code className="text-amber-200">winget install Gyan.FFmpeg</code>), then click Re-scan GPU.
+                  {gpuInfo.nvencDiagnostic ||
+                    'NVIDIA GPU detected, but FFmpeg with NVENC could not initialize. Click "Install FFmpeg (GPU)" above or update your NVIDIA driver, then click Re-scan GPU.'}
                 </span>
               ) : gpuInfo?.environment === 'cloud-hosted' ? (
                 <>
@@ -296,14 +354,36 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     {
                       id: 'auto' as const,
                       title: 'Auto Best',
-                      sub: gpuInfo?.nvencReady ? 'NVIDIA NVENC' : 'CFR H.264 MP4',
+                      sub: gpuInfo?.nvencReady
+                        ? 'NVIDIA NVENC'
+                        : gpuInfo?.hardwareReady
+                        ? gpuInfo.activeEncoder === 'h264_qsv'
+                          ? 'Intel Quick Sync'
+                          : gpuInfo.activeEncoder === 'h264_mf'
+                          ? 'Windows GPU'
+                          : 'Hardware GPU'
+                        : 'CFR H.264 MP4',
                       disabled: false,
                     },
                     {
                       id: 'nvenc' as const,
-                      title: 'NVIDIA NVENC',
-                      sub: gpuInfo?.nvencReady ? 'Hardware GPU' : 'Local PC Only',
-                      disabled: !gpuInfo?.nvencReady,
+                      title: gpuInfo?.nvencReady
+                        ? 'NVIDIA NVENC'
+                        : gpuInfo?.hardwareReady
+                        ? 'Hardware GPU'
+                        : 'NVIDIA NVENC',
+                      sub: gpuInfo?.nvencReady
+                        ? 'Hardware GPU'
+                        : gpuInfo?.hardwareReady
+                        ? gpuInfo.activeEncoder === 'h264_qsv'
+                          ? 'Intel QSV GPU'
+                          : gpuInfo.activeEncoder === 'h264_mf'
+                          ? 'Win MediaFoundation'
+                          : 'Hardware GPU'
+                        : gpuInfo?.environment === 'local-computer'
+                        ? 'See status above'
+                        : 'Local PC Only',
+                      disabled: !gpuInfo?.hardwareReady,
                     },
                     {
                       id: 'cpu' as const,
