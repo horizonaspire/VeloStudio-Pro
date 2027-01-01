@@ -1,9 +1,17 @@
-import type { CustomHudStyleDefinition, HudConfig, StudioProject } from '../types/studio';
+import type {
+  CustomHudStyleDefinition,
+  HudConfig,
+  RideTelemetry,
+  StudioProject,
+} from '../types/studio';
 
 const PROJECTS_KEY = 'velostudio_pro_projects_v1';
 const AUTOSAVE_KEY = 'velostudio_pro_autosave_v1';
 const PRESETS_KEY = 'velostudio_pro_custom_presets_v1';
 const CUSTOM_STYLES_KEY = 'velostudio_pro_custom_styles_v1';
+
+const RIDE_DB_NAME = 'velostudio_pro_rides_v1';
+const RIDE_STORE_NAME = 'rides';
 
 export interface SavedCustomPreset {
   id: string;
@@ -12,19 +20,162 @@ export interface SavedCustomPreset {
   hud: HudConfig;
 }
 
+export interface PersistedProjectBundle extends StudioProject {
+  /** Embedded FIT/GPX/TCX telemetry saved inside .velostudio.json project files */
+  savedRide?: RideTelemetry | null;
+  savedGhostRide?: RideTelemetry | null;
+}
+
+function isTransientBlobUrl(url?: string | null): boolean {
+  return Boolean(url && url.startsWith('blob:'));
+}
+
 function stripTransientUrls(project: StudioProject): StudioProject {
   return {
     ...project,
     updatedAt: new Date().toISOString(),
     clips: project.clips.map((c) => ({
       ...c,
-      videoUrl: c.sourceType === 'file' ? undefined : c.videoUrl,
+      // Keep persistent server-transcoded /api/preview-media/... URLs; only strip dead blob: URLs
+      videoUrl: c.sourceType === 'file' && isTransientBlobUrl(c.videoUrl) ? undefined : c.videoUrl,
     })),
     audio: {
       ...project.audio,
-      musicUrl: null,
+      musicUrl: isTransientBlobUrl(project.audio.musicUrl) ? null : project.audio.musicUrl,
     },
   };
+}
+
+function openRideDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(RIDE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(RIDE_STORE_NAME)) {
+          db.createObjectStore(RIDE_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutRide(key: string, value: RideTelemetry | null): Promise<void> {
+  const db = await openRideDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(RIDE_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(RIDE_STORE_NAME);
+      if (value) {
+        store.put(value, key);
+      } else {
+        store.delete(key);
+      }
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function idbGetRide(key: string): Promise<RideTelemetry | null> {
+  const db = await openRideDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(RIDE_STORE_NAME, 'readonly');
+      const req = tx.objectStore(RIDE_STORE_NAME).get(key);
+      req.onsuccess = () => {
+        const val = req.result as RideTelemetry | undefined;
+        db.close();
+        if (val && Array.isArray(val.samples) && val.samples.length > 0 && val.summary) {
+          resolve(val);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function saveAutosaveRide(
+  ride: RideTelemetry | null,
+  projectId?: string,
+  ghostRide?: RideTelemetry | null
+): Promise<void> {
+  // Only persist real imported rides (FIT/GPX/TCX/GPMF) so demo rides never overwrite a saved FIT
+  if (ride && ride.sourceFormat !== 'DEMO') {
+    await idbPutRide('autosave:ride', ride);
+    if (projectId) {
+      await idbPutRide(`project:${projectId}:ride`, ride);
+    }
+  } else if (ride === null) {
+    await idbPutRide('autosave:ride', null);
+  }
+  if (ghostRide !== undefined) {
+    if (ghostRide && ghostRide.sourceFormat !== 'DEMO') {
+      await idbPutRide('autosave:ghost', ghostRide);
+      if (projectId) {
+        await idbPutRide(`project:${projectId}:ghost`, ghostRide);
+      }
+    } else if (ghostRide === null) {
+      await idbPutRide('autosave:ghost', null);
+    }
+  }
+}
+
+export async function loadAutosaveRide(
+  projectId?: string
+): Promise<{ ride: RideTelemetry | null; ghostRide: RideTelemetry | null }> {
+  const projRide = projectId ? await idbGetRide(`project:${projectId}:ride`) : null;
+  const autoRide = projRide ?? (await idbGetRide('autosave:ride'));
+  const projGhost = projectId ? await idbGetRide(`project:${projectId}:ghost`) : null;
+  const autoGhost = projGhost ?? (await idbGetRide('autosave:ghost'));
+  return { ride: autoRide, ghostRide: autoGhost };
+}
+
+export async function saveProjectRide(
+  projectId: string,
+  ride: RideTelemetry | null,
+  ghostRide?: RideTelemetry | null
+): Promise<void> {
+  if (ride && ride.sourceFormat !== 'DEMO') {
+    await idbPutRide(`project:${projectId}:ride`, ride);
+  }
+  if (ghostRide && ghostRide.sourceFormat !== 'DEMO') {
+    await idbPutRide(`project:${projectId}:ghost`, ghostRide);
+  }
+}
+
+export async function loadProjectRide(
+  projectId: string
+): Promise<{ ride: RideTelemetry | null; ghostRide: RideTelemetry | null }> {
+  const [ride, ghostRide] = await Promise.all([
+    idbGetRide(`project:${projectId}:ride`),
+    idbGetRide(`project:${projectId}:ghost`),
+  ]);
+  return { ride, ghostRide };
 }
 
 export function saveAutosaveProject(project: StudioProject): string {
@@ -227,8 +378,16 @@ export function exportStyleJsonFile(style: CustomHudStyleDefinition) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-export function exportProjectFile(project: StudioProject) {
-  const clean = stripTransientUrls(project);
+export function exportProjectFile(
+  project: StudioProject,
+  ride?: RideTelemetry | null,
+  ghostRide?: RideTelemetry | null
+) {
+  const clean: PersistedProjectBundle = {
+    ...stripTransientUrls(project),
+    ...(ride && ride.sourceFormat !== 'DEMO' ? { savedRide: ride } : {}),
+    ...(ghostRide && ghostRide.sourceFormat !== 'DEMO' ? { savedGhostRide: ghostRide } : {}),
+  };
   const blob = new Blob([JSON.stringify(clean, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

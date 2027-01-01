@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import {
   ClipboardPaste,
+  Compass,
   Copy,
   Crosshair,
   Eye,
@@ -112,6 +113,8 @@ interface RightInspectorProps {
   onJumpToOutroCard: () => void;
   onUpdateSyncOffset: (ms: number) => void;
   onAutoSyncByClock: () => void;
+  onImportTelemetryFile?: (file: File) => void;
+  onOpenRideSyncStudio?: (clipId?: string) => void;
   onSetDriftPin: (pinNumber: 1 | 2) => void;
   onClearDriftPins: () => void;
   onMarkLapAtPlayhead: () => void;
@@ -199,6 +202,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onJumpToOutroCard,
   onUpdateSyncOffset,
   onAutoSyncByClock,
+  onImportTelemetryFile,
+  onOpenRideSyncStudio,
   onSetDriftPin,
   onClearDriftPins,
   onMarkLapAtPlayhead,
@@ -215,6 +220,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onApplyTransitionToAll,
 }) => {
   const mvrPhotoInputRef = useRef<HTMLInputElement>(null);
+  const clipFitInputRef = useRef<HTMLInputElement>(null);
 
   const selectedClip =
     selection?.kind === 'clip'
@@ -316,6 +322,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             };
             reader.readAsDataURL(f);
           }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={clipFitInputRef}
+        type="file"
+        accept=".fit,.fitt,.gpx,.tcx"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f && onImportTelemetryFile) onImportTelemetryFile(f);
           e.target.value = '';
         }}
       />
@@ -751,6 +768,35 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     </span>
                   </div>
 
+                  {ride.sourceFormat === 'DEMO' ? (
+                    <div className="space-y-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-2">
+                      <div className="text-[11px] font-medium text-amber-200">
+                        Demo Ride (Stelvio Pass · 75s) is active
+                      </div>
+                      <p className="text-[10px] leading-relaxed text-amber-200/80">
+                        Your real .FIT file isn&apos;t loaded yet, so clips are clamping to the 75s demo speed. Load your .FIT/.GPX file once — it will stay saved automatically.
+                      </p>
+                      {onImportTelemetryFile && (
+                        <button
+                          onClick={() => clipFitInputRef.current?.click()}
+                          className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/20 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 transition-colors"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          Load .FIT / .GPX File Now
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between rounded border border-white/[0.06] bg-[#111317] px-2 py-1 text-[10px] text-slate-400">
+                      <span className="truncate font-medium text-slate-300">
+                        {ride.sourceFormat}: {ride.name}
+                      </span>
+                      <span className="shrink-0 font-mono-tabular text-slate-400">
+                        {ride.summary.totalDistanceKm} km
+                      </span>
+                    </div>
+                  )}
+
                   {/* Live telemetry readout at clip start */}
                   <div className="grid grid-cols-4 gap-1 rounded border border-white/[0.07] bg-[#14171D] p-1.5 text-center">
                     <div>
@@ -818,6 +864,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     ))}
                   </div>
 
+                  {onOpenRideSyncStudio && (
+                    <button
+                      onClick={() => onOpenRideSyncStudio(selectedClip.id)}
+                      className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-400/45 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 transition-colors"
+                    >
+                      <Compass className="h-3.5 w-3.5 text-amber-300" />
+                      Open Visual Map &amp; FIT Sync Studio
+                    </button>
+                  )}
                   <button
                     onClick={onAutoSyncByClock}
                     className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
@@ -826,7 +881,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     Auto-Sync All Clips (GPS &amp; Clock)
                   </button>
                   <p className="text-[10px] leading-relaxed text-slate-500">
-                    Drag the slider above to place this clip on its exact road on the map — speed, power, and location update live.
+                    Click a road on the interactive map or scrub above to lock this clip to its exact speed, power, and GPS route position.
                   </p>
                 </div>
               );
@@ -2902,6 +2957,43 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   {(project.syncOffsetMs / 1000).toFixed(2)}s
                 </span>
               </div>
+              {ride.sourceFormat === 'DEMO' ? (
+                <div className="space-y-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-2">
+                  <div className="text-[11px] font-medium text-amber-200">
+                    Demo Ride (Stelvio Pass · 75s) is active
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-amber-200/80">
+                    Load your real .FIT / .GPX file so every clip gets its own speed, power, and route position. Once loaded, it stays saved automatically.
+                  </p>
+                  {onImportTelemetryFile && (
+                    <button
+                      onClick={() => clipFitInputRef.current?.click()}
+                      className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/20 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 transition-colors"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Load .FIT / .GPX File Now
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center justify-between rounded border border-white/[0.06] bg-[#111317] px-2 py-1 text-[10px] text-slate-400">
+                  <span className="truncate font-medium text-slate-300">
+                    {ride.sourceFormat}: {ride.name}
+                  </span>
+                  <span className="shrink-0 font-mono-tabular text-slate-400">
+                    {ride.summary.totalDistanceKm} km
+                  </span>
+                </div>
+              )}
+              {onOpenRideSyncStudio && (
+                <button
+                  onClick={() => onOpenRideSyncStudio()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-400/45 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 transition-colors"
+                >
+                  <Compass className="h-3.5 w-3.5 text-amber-300" />
+                  Open Visual Map &amp; FIT Sync Studio
+                </button>
+              )}
               <button
                 onClick={onAutoSyncByClock}
                 className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"

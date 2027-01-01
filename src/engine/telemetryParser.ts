@@ -494,10 +494,10 @@ function extractTextMetadataFromMoov(buf: ArrayBuffer): {
     }
   }
 
-  // Extract ISO-6709 GPS coordinates (iPhone/Android MOV/MP4: "+06.5774+003.3212+041.000/" or "+06.5774+003.3212/")
+  // Extract ISO-6709 GPS coordinates (iPhone MOV "+06.5774+003.3212+041.000/" and Android MP4 "+06.5774+003.3212")
   let gpsLat: number | undefined;
   let gpsLon: number | undefined;
-  const iso6709Regex = /([+-]\d{2}\.\d{3,8})([+-]\d{3}\.\d{3,8})(?:[+-]\d+(?:\.\d+)?)?\//g;
+  const iso6709Regex = /(?:^|[^0-9.])([+-]\d{1,2}\.\d{3,8})([+-]\d{1,3}\.\d{3,8})(?:[+-]\d+(?:\.\d+)?)?(?:\/|\x00|[^0-9.+-]|$)/g;
   while ((m = iso6709Regex.exec(ascii)) !== null) {
     const lat = parseFloat(m[1]);
     const lon = parseFloat(m[2]);
@@ -1811,14 +1811,15 @@ export function mapTimelineToRideTime(
 ): number {
   const rawRideForTimeline = (tlSec: number): number => {
     const { placements } = computeTimelinePlacements(clips);
-    let r = 0;
-    for (const p of placements) {
-      if (tlSec >= p.timelineEndSec) {
-        r = p.rideEndSec;
-      } else if (tlSec >= p.timelineStartSec) {
+    const ordered = [...placements].sort((a, b) => a.timelineStartSec - b.timelineStartSec);
+    let r = ordered[0]?.rideStartSec ?? 0;
+    for (const p of ordered) {
+      if (tlSec >= p.timelineStartSec && tlSec <= p.timelineEndSec) {
         const localTimeline = tlSec - p.timelineStartSec;
-        r = p.rideStartSec + localTimeline * p.clip.speedMultiplier;
-        break;
+        return p.rideStartSec + localTimeline * p.clip.speedMultiplier;
+      }
+      if (tlSec > p.timelineEndSec) {
+        r = p.rideEndSec;
       }
     }
     return r;

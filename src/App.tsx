@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   Clock,
+  Compass,
   Download,
   FileDown,
   FilePlus2,
@@ -51,10 +52,15 @@ import {
   listCustomStyles,
   listSavedProjects,
   loadAutosaveProject,
+  loadAutosaveRide,
+  loadProjectRide,
   saveAutosaveProject,
+  saveAutosaveRide,
   saveCustomPreset,
   saveCustomStylesList,
+  saveProjectRide,
   saveProjectToLibrary,
+  type PersistedProjectBundle,
   type SavedCustomPreset,
 } from './engine/storage';
 import {
@@ -107,6 +113,7 @@ import {
   TutorialVideoModal,
   type TutorialQuickAction,
 } from './components/TutorialVideoModal';
+import { RideSyncStudioModal } from './components/RideSyncStudioModal';
 import type {
   AspectRatio,
   AudioConfig,
@@ -233,6 +240,34 @@ export default function App() {
   const [ghostRide, setGhostRide] = useState<RideTelemetry | null>(() =>
     createDemoRideTelemetry(true)
   );
+  const rideRef = useRef<RideTelemetry>(ride);
+  rideRef.current = ride;
+
+  // Restore saved real .FIT / .GPX / .TCX telemetry from IndexedDB on startup so reloads never revert to Stelvio Demo
+  useEffect(() => {
+    let cancelled = false;
+    void loadAutosaveRide(project.id).then(({ ride: savedRide, ghostRide: savedGhost }) => {
+      if (cancelled) return;
+      if (savedRide && savedRide.sourceFormat !== 'DEMO') {
+        setRide(savedRide);
+      }
+      if (savedGhost && savedGhost.sourceFormat !== 'DEMO') {
+        setGhostRide(savedGhost);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Automatically persist real imported .FIT / .GPX / .TCX rides to IndexedDB whenever ride or project changes
+  useEffect(() => {
+    if (ride.sourceFormat !== 'DEMO') {
+      void saveAutosaveRide(ride, project.id, ghostRide);
+    }
+  }, [ride, ghostRide, project.id]);
 
   const [leftTab, setLeftTab] = useState<LeftTab>('styles');
   const [activeTool, setActiveTool] = useState<TimelineTool>('select');
@@ -304,6 +339,8 @@ export default function App() {
   const [addStyleModalOpen, setAddStyleModalOpen] = useState(false);
   const [newProjectWizardOpen, setNewProjectWizardOpen] = useState(false);
   const [tutorialModalOpen, setTutorialModalOpen] = useState(false);
+  const [rideSyncStudioOpen, setRideSyncStudioOpen] = useState(false);
+  const [rideSyncStudioClipId, setRideSyncStudioClipId] = useState<string | null>(null);
 
   const activeCustomStyle = useMemo(
     () =>
@@ -605,6 +642,36 @@ export default function App() {
 
         const vid = attachVideoElement(clipId, data.url, { isRear: opts?.isRear });
 
+        const mergeServerMeta = (c: VideoClip): { clip: VideoClip; improved: boolean } => {
+          const rankSrc = (s?: VideoClip['creationSource']) =>
+            s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
+          const nextGpsLat =
+            c.gpsLat === undefined && typeof data.gpsLat === 'number' ? data.gpsLat : c.gpsLat;
+          const nextGpsLon =
+            c.gpsLon === undefined && typeof data.gpsLon === 'number' ? data.gpsLon : c.gpsLon;
+          const shouldUpgradeClock =
+            typeof data.creationEpochMs === 'number' &&
+            (c.creationEpochMs === undefined ||
+              rankSrc(data.creationSource) > rankSrc(c.creationSource));
+          const nextEpoch = shouldUpgradeClock ? data.creationEpochMs : c.creationEpochMs;
+          const nextSrc = shouldUpgradeClock ? data.creationSource : c.creationSource;
+          const improved =
+            nextGpsLat !== c.gpsLat ||
+            nextGpsLon !== c.gpsLon ||
+            nextEpoch !== c.creationEpochMs ||
+            nextSrc !== c.creationSource;
+          return {
+            improved,
+            clip: {
+              ...c,
+              gpsLat: nextGpsLat,
+              gpsLon: nextGpsLon,
+              creationEpochMs: nextEpoch,
+              creationSource: nextSrc,
+            },
+          };
+        };
+
         const applyDuration = (durSec: number) => {
           const safeDur = Number.isFinite(durSec) && durSec > 0.5 ? durSec : 15;
           setProject((prev) => {
@@ -637,22 +704,30 @@ export default function App() {
                 ),
               };
             }
+            let metaImproved = false;
+            const mappedClips = prev.clips.map((c) => {
+              if (c.id !== clipId) return c;
+              const merged = mergeServerMeta(c);
+              if (merged.improved) metaImproved = true;
+              return {
+                ...merged.clip,
+                videoUrl: data.url,
+                sourceDurationSec: safeDur,
+                trimStartSec: Math.min(c.trimStartSec, Math.max(0, safeDur - 0.5)),
+                trimEndSec:
+                  c.trimEndSec <= 0.5 || c.trimEndSec > safeDur || c.sourceDurationSec === 15
+                    ? safeDur
+                    : c.trimEndSec,
+              };
+            });
+            const activeRide = rideRef.current;
+            if (metaImproved && activeRide.sourceFormat !== 'DEMO') {
+              const synced = syncAllClipsToRide(mappedClips, activeRide, { preserveManual: true });
+              return { ...prev, clips: synced.clips, syncOffsetMs: synced.syncOffsetMs };
+            }
             return {
               ...prev,
-              clips: prev.clips.map((c) =>
-                c.id === clipId
-                  ? {
-                      ...c,
-                      videoUrl: data.url,
-                      sourceDurationSec: safeDur,
-                      trimStartSec: Math.min(c.trimStartSec, Math.max(0, safeDur - 0.5)),
-                      trimEndSec:
-                        c.trimEndSec <= 0.5 || c.trimEndSec > safeDur || c.sourceDurationSec === 15
-                          ? safeDur
-                          : c.trimEndSec,
-                    }
-                  : c
-              ),
+              clips: mappedClips,
             };
           });
         };
@@ -685,11 +760,21 @@ export default function App() {
                 ),
               };
             }
+            let metaImproved = false;
+            const mappedClips = prev.clips.map((c) => {
+              if (c.id !== clipId) return c;
+              const merged = mergeServerMeta(c);
+              if (merged.improved) metaImproved = true;
+              return { ...merged.clip, videoUrl: data.url };
+            });
+            const activeRide = rideRef.current;
+            if (metaImproved && activeRide.sourceFormat !== 'DEMO') {
+              const synced = syncAllClipsToRide(mappedClips, activeRide, { preserveManual: true });
+              return { ...prev, clips: synced.clips, syncOffsetMs: synced.syncOffsetMs };
+            }
             return {
               ...prev,
-              clips: prev.clips.map((c) =>
-                c.id === clipId ? { ...c, videoUrl: data.url } : c
-              ),
+              clips: mappedClips,
             };
           });
         }
@@ -717,47 +802,6 @@ export default function App() {
       }
     },
     [attachVideoElement, notify, setProject, totalDurationSec]
-  );
-
-  // Unified codec/frame-decode watchdog: catches Windows Chrome MOV/HEVC clips that load metadata
-  // (or error out) without ever decoding a visible video frame (readyState < 2 or videoWidth === 0)
-  const watchClipPlayability = useCallback(
-    (
-      clipId: string,
-      file: File | undefined,
-      vid: HTMLVideoElement,
-      opts?: { isRear?: boolean; isOverlay?: boolean }
-    ) => {
-      if (!file) return;
-      let triggered = false;
-      const triggerTranscode = () => {
-        if (triggered) return;
-        const currentEl = opts?.isRear
-          ? rearVideoRef.current
-          : videoElementsRef.current.get(clipId);
-        if (currentEl !== vid) return;
-        if (vid.readyState >= 2 && vid.videoWidth > 0 && !vid.error) return;
-        triggered = true;
-        void transcodeFileToPlayableUrl(file, clipId, opts);
-      };
-
-      const onErr = () => triggerTranscode();
-      const onData = () => {
-        if (vid.videoWidth === 0) {
-          triggerTranscode();
-        } else {
-          window.clearTimeout(timer);
-        }
-      };
-
-      vid.addEventListener('error', onErr, { once: true });
-      vid.addEventListener('loadeddata', onData, { once: true });
-
-      const timer = window.setTimeout(() => {
-        triggerTranscode();
-      }, 2800);
-    },
-    [transcodeFileToPlayableUrl]
   );
 
   // Auto-attach persisted server-backed media (/api/preview-media/... & bundled /audio/...) on load/switch
@@ -1648,13 +1692,7 @@ export default function App() {
 
   const handleImportRearCamFile = async (file: File) => {
     const url = URL.createObjectURL(file);
-    const lower = file.name.toLowerCase();
-    const needsTranscode =
-      lower.endsWith('.mkv') ||
-      lower.endsWith('.avi') ||
-      lower.endsWith('.mts') ||
-      lower.endsWith('.m2ts') ||
-      lower.endsWith('.lrv');
+    transcodedClipSetRef.current.delete('rear-cam');
 
     let autoSyncMs = project.rearCam?.syncOffsetMs ?? 0;
     try {
@@ -1678,23 +1716,13 @@ export default function App() {
       syncOffsetMs: autoSyncMs,
     });
 
-    if (needsTranscode) {
-      void transcodeFileToPlayableUrl(file, 'rear-cam', { isRear: true });
-    } else {
-      const vid = attachVideoElement('rear-cam', url, { isRear: true });
-      vid.onloadedmetadata = () => {
-        window.setTimeout(() => {
-          if (rearVideoRef.current && rearVideoRef.current.videoWidth === 0) {
-            void transcodeFileToPlayableUrl(file, 'rear-cam', { isRear: true });
-          }
-        }, 550);
-      };
-    }
+    // Immediately convert Rear-Cam PiP clip to universal H.264 MP4 on link
+    void transcodeFileToPlayableUrl(file, 'rear-cam', { isRear: true });
 
     notify(
       `Loaded Rear-Cam PiP: ${file.name}${
         autoSyncMs !== 0 ? ` (clock-synced ${(autoSyncMs / 1000).toFixed(1)}s)` : ''
-      }`
+      } — auto-fixing format…`
     );
   };
 
@@ -1727,14 +1755,20 @@ export default function App() {
       })
     );
 
+    const liveRide = rideRef.current;
+    if (liveRide.sourceFormat === 'DEMO') {
+      notify('Demo Stelvio ride is active — import your .FIT / .GPX file first to auto-sync clips.');
+      return;
+    }
+
     const hasRealSyncMeta = enrichedClips.some(
       (c) =>
         (typeof c.gpsLat === 'number' && typeof c.gpsLon === 'number') ||
-        (c.creationEpochMs && ride.startEpochMs)
+        (c.creationEpochMs && liveRide.startEpochMs)
     );
 
     if (hasRealSyncMeta) {
-      const synced = syncAllClipsToRide(enrichedClips, ride, { preserveManual: false });
+      const synced = syncAllClipsToRide(enrichedClips, liveRide, { preserveManual: false });
       setProject((prev) => ({
         ...prev,
         clips: synced.clips,
@@ -1887,115 +1921,68 @@ export default function App() {
       rawFileMapRef.current.set(clipId, file);
 
       const lower = file.name.toLowerCase();
-      const needsImmediateTranscode = /\.(mkv|avi|mts|m2ts|insv|360|ts|flv|wmv)$/.test(lower);
       const url = URL.createObjectURL(file);
 
-      const insertClip = (
-        dur: number,
-        syncMeta?: {
-          creationEpochMs: number;
-          creationSource: 'quicktime-iso' | 'mvhd' | 'file-mtime';
-          gpsLat?: number;
-          gpsLon?: number;
-        }
-      ) => {
-        const matched = syncMeta
-          ? matchClipToRide(
-              {
-                creationEpochMs: syncMeta.creationEpochMs,
-                creationSource: syncMeta.creationSource,
-                gpsLat: syncMeta.gpsLat,
-                gpsLon: syncMeta.gpsLon,
-                trimStartSec: 0,
-              },
-              ride
-            )
-          : null;
-
-        const newClip: VideoClip = {
-          id: clipId,
-          name: file.name,
-          sourceType: 'file',
-          videoUrl: url,
-          creationEpochMs: syncMeta?.creationEpochMs,
-          creationSource: syncMeta?.creationSource,
-          gpsLat: syncMeta?.gpsLat,
-          gpsLon: syncMeta?.gpsLon,
-          rideStartSec: matched?.matched ? matched.rideStartSec : undefined,
-          syncSource: matched?.matched ? matched.syncSource : undefined,
-          sourceDurationSec: dur,
-          trimStartSec: 0,
-          trimEndSec: dur,
-          speedMultiplier: 1,
-          colorLook: 'original',
-          stabilize: false,
-          transitionOut: 'crossfade',
-          transitionDurationSec: 0.6,
-          volume: 0.9,
-        };
-        setProject((prev) => ({
-          ...prev,
-          clips:
-            hasOnlyDemo && prev.clips.every((c) => c.sourceType === 'demo')
-              ? [newClip]
-              : prev.clips.some((c) => c.id === clipId)
-              ? prev.clips.map((c) => (c.id === clipId ? newClip : c))
-              : [...prev.clips, newClip],
-        }));
-        setPlayheadSec(introDurationSec);
+      const placeholderClip: VideoClip = {
+        id: clipId,
+        name: file.name,
+        sourceType: 'file',
+        videoUrl: url,
+        sourceDurationSec: 15,
+        trimStartSec: 0,
+        trimEndSec: 15,
+        speedMultiplier: 1,
+        colorLook: 'original',
+        stabilize: false,
+        transitionOut: 'crossfade',
+        transitionDurationSec: 0.6,
+        volume: 0.9,
       };
 
-      if (needsImmediateTranscode) {
-        void readVideoSyncMetadata(file, 15).then((syncMeta) => {
-          insertClip(15, syncMeta);
-        });
-        void transcodeFileToPlayableUrl(file, clipId);
-        return;
-      }
+      setProject((prev) => ({
+        ...prev,
+        clips:
+          hasOnlyDemo && prev.clips.every((c) => c.sourceType === 'demo')
+            ? [placeholderClip]
+            : prev.clips.some((c) => c.id === clipId)
+            ? prev.clips.map((c) => (c.id === clipId ? placeholderClip : c))
+            : [...prev.clips, placeholderClip],
+      }));
+      setPlayheadSec(introDurationSec);
 
-      const video = attachVideoElement(clipId, url);
-      let handledMetadata = false;
+      // Immediately start universal H.264 format conversion right when the clip is linked
+      void transcodeFileToPlayableUrl(file, clipId);
 
-      // Fallback timer: if browser can't parse codec metadata within 2.6s, auto-transcode via FFmpeg
-      const probeTimer = window.setTimeout(() => {
-        if (!handledMetadata) {
-          void readVideoSyncMetadata(file, 15).then((syncMeta) => {
-            if (!handledMetadata) insertClip(15, syncMeta);
-          });
-          void transcodeFileToPlayableUrl(file, clipId);
-        }
-      }, 2600);
-
-      video.onerror = () => {
-        window.clearTimeout(probeTimer);
-        if (!handledMetadata) {
-          handledMetadata = true;
-          void readVideoSyncMetadata(file, 15).then((syncMeta) => {
-            insertClip(15, syncMeta);
-          });
-        }
-        void transcodeFileToPlayableUrl(file, clipId);
-      };
-
-      video.onloadedmetadata = async () => {
-        window.clearTimeout(probeTimer);
-        handledMetadata = true;
-        const dur = Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 15;
-        const syncMeta = await readVideoSyncMetadata(file, dur);
-        insertClip(dur, syncMeta);
-
-        // Verify browser can actually decode frames (catches Windows HEVC .MOV where metadata loads but frames never render)
-        watchClipPlayability(clipId, file, video);
-        window.setTimeout(() => {
-          const liveVid = videoElementsRef.current.get(clipId);
-          if (liveVid && liveVid.readyState >= 2 && liveVid.videoWidth > 0) {
-            notify(`Imported video: ${file.name} (${dur.toFixed(1)}s)`);
+      // Extract QuickTime ISO-8601 date + GPS coordinates from original file for accurate FIT & Map sync
+      void readVideoSyncMetadata(file, 15).then((syncMeta) => {
+        const liveRide = rideRef.current;
+        setProject((prev) => {
+          const withMeta = prev.clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  creationEpochMs: syncMeta.creationEpochMs,
+                  creationSource: syncMeta.creationSource,
+                  gpsLat: syncMeta.gpsLat,
+                  gpsLon: syncMeta.gpsLon,
+                }
+              : c
+          );
+          if (liveRide.sourceFormat === 'DEMO') {
+            return { ...prev, clips: withMeta };
           }
-        }, 650);
+          const synced = syncAllClipsToRide(withMeta, liveRide, { preserveManual: true });
+          return {
+            ...prev,
+            clips: synced.clips,
+            syncOffsetMs: 0,
+          };
+        });
+      });
 
-        // Automatically extract GoPro GPMF embedded GPS telemetry if present in MP4
-        if (lower.endsWith('.mp4')) {
-          const gpmfRide = await extractGoproGpmfTelemetry(file, dur);
+      // Automatically extract GoPro GPMF embedded GPS telemetry if present in MP4
+      if (lower.endsWith('.mp4')) {
+        void extractGoproGpmfTelemetry(file, 15).then((gpmfRide) => {
           if (gpmfRide) {
             setRide((curRide) => {
               if (curRide.sourceFormat === 'DEMO' || curRide.sourceFormat === 'GPMF') {
@@ -2008,8 +1995,8 @@ export default function App() {
               return curRide;
             });
           }
-        }
-      };
+        });
+      }
     });
   };
 
@@ -2140,58 +2127,36 @@ export default function App() {
           : c
       ),
     }));
-    const video = attachVideoElement(clipId, url);
-    watchClipPlayability(clipId, file, video);
+
+    // Immediately auto-fix format to universal H.264 MP4 right when the clip is relinked
+    void transcodeFileToPlayableUrl(file, clipId);
 
     // Immediately extract QuickTime ISO date + GPS coordinates from the relinked file so FIT & Map lock accurately
     void readVideoSyncMetadata(file, 15).then((syncMeta) => {
-      setProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) => {
-          if (c.id !== clipId) return c;
-          const match = matchClipToRide(
-            {
-              creationEpochMs: syncMeta.creationEpochMs,
-              creationSource: syncMeta.creationSource,
-              gpsLat: syncMeta.gpsLat,
-              gpsLon: syncMeta.gpsLon,
-              trimStartSec: c.trimStartSec,
-            },
-            ride
-          );
-          const shouldApplySync = match.matched && c.syncSource !== 'manual';
-          return {
-            ...c,
-            creationEpochMs: syncMeta.creationEpochMs,
-            creationSource: syncMeta.creationSource,
-            gpsLat: syncMeta.gpsLat,
-            gpsLon: syncMeta.gpsLon,
-            ...(shouldApplySync
-              ? { rideStartSec: match.rideStartSec, syncSource: match.syncSource }
-              : {}),
-          };
-        }),
-      }));
-    });
-
-    video.onloadedmetadata = () => {
-      const dur = Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 15;
-      setProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) =>
+      const liveRide = rideRef.current;
+      setProject((prev) => {
+        const withMeta = prev.clips.map((c) =>
           c.id === clipId
             ? {
                 ...c,
-                name: file.name,
-                videoUrl: url,
-                sourceDurationSec: dur,
-                trimEndSec: Math.min(c.trimEndSec, dur),
+                creationEpochMs: syncMeta.creationEpochMs,
+                creationSource: syncMeta.creationSource,
+                gpsLat: syncMeta.gpsLat,
+                gpsLon: syncMeta.gpsLon,
               }
             : c
-        ),
-      }));
-      notify(`Relinked offline media: ${file.name}`);
-    };
+        );
+        if (liveRide.sourceFormat === 'DEMO') {
+          return { ...prev, clips: withMeta };
+        }
+        const synced = syncAllClipsToRide(withMeta, liveRide, { preserveManual: true });
+        return {
+          ...prev,
+          clips: synced.clips,
+          syncOffsetMs: 0,
+        };
+      });
+    });
   };
 
   // 1-Click Viral Highlight Reel Builder (auto-slices & stitches top ride peaks)
@@ -2415,10 +2380,12 @@ export default function App() {
       const parsed = await parseTelemetryFile(file);
       if (isGhost) {
         setGhostRide(parsed);
+        void saveAutosaveRide(rideRef.current, project.id, parsed);
         updateHud({ showGhostComparison: true });
         notify(`Loaded Ghost PR track: ${parsed.name} (${parsed.samples.length} samples)`);
       } else {
         setRide(parsed);
+        void saveAutosaveRide(parsed, project.id, ghostRide);
 
         // Enrich any clips that have raw File handles on disk with QuickTime ISO date + GPS before syncing
         const enrichedClips: VideoClip[] = await Promise.all(
@@ -2817,6 +2784,7 @@ export default function App() {
     setGhostRide(nextGhostRide ?? null);
     setProject(nextProject);
     saveAutosaveProject(nextProject);
+    void saveAutosaveRide(nextRide, nextProject.id, nextGhostRide ?? null);
     setSavedProjects(saveProjectToLibrary(nextProject));
 
     // Populate Media Bin strictly with the user's newly loaded clips (zero Demo clips)
@@ -2833,32 +2801,24 @@ export default function App() {
     setMediaBin(nextBin);
     setActiveSourceBinId(nextBin[0]?.id ?? null);
 
-    // Register raw files and attach HTMLVideoElements (+ auto-transcode HEVC/MOV/MKV if browser can't decode frames)
+    // Register raw files and immediately auto-fix every linked clip to universal H.264 MP4
     const fileLookup = new Map(clipFiles.map((cf) => [cf.id, cf]));
     nextProject.clips.forEach((clip) => {
       const entry = fileLookup.get(clip.id);
       if (entry) {
         rawFileMapRef.current.set(clip.id, entry.file);
         binFileMapRef.current.set(`bin-${clip.id}`, entry.file);
-      }
-      if (entry?.needsTranscode) {
+        transcodedClipSetRef.current.delete(clip.id);
         void transcodeFileToPlayableUrl(entry.file, clip.id);
       } else if (clip.videoUrl) {
-        const vid = attachVideoElement(clip.id, clip.videoUrl);
-        if (entry) {
-          watchClipPlayability(clip.id, entry.file, vid);
-        }
+        attachVideoElement(clip.id, clip.videoUrl);
       }
     });
 
-    // Attach optional Rear-Cam PiP video element (+ auto-transcode if HEVC/MOV/MKV)
+    // Immediately auto-fix Rear-Cam PiP clip if linked
     if (rearCamFile && nextProject.rearCam?.videoUrl) {
-      if (rearCamFile.needsTranscode) {
-        void transcodeFileToPlayableUrl(rearCamFile.file, 'rear-cam', { isRear: true });
-      } else {
-        const rVid = attachVideoElement('rear-cam', nextProject.rearCam.videoUrl, { isRear: true });
-        watchClipPlayability('rear-cam', rearCamFile.file, rVid, { isRear: true });
-      }
+      transcodedClipSetRef.current.delete('rear-cam');
+      void transcodeFileToPlayableUrl(rearCamFile.file, 'rear-cam', { isRear: true });
     }
 
     // Attach optional music track + beat detection
@@ -4342,34 +4302,8 @@ export default function App() {
         muted: true,
       });
 
-      if (needsTranscode) {
-        void transcodeFileToPlayableUrl(file, id, { isOverlay: true });
-      } else {
-        const vid = attachVideoElement(id, url);
-        vid.onloadedmetadata = () => {
-          const dur = Number.isFinite(vid.duration) && vid.duration > 0.5 ? vid.duration : 10;
-          setProject((prev) => ({
-            ...prev,
-            overlayVideoClips: (prev.overlayVideoClips ?? []).map((ov) =>
-              ov.id === id
-                ? {
-                    ...ov,
-                    sourceDurationSec: dur,
-                    endTimeSec: Number(
-                      Math.min(totalDurationSec, ov.startTimeSec + Math.min(dur, 30)).toFixed(2)
-                    ),
-                  }
-                : ov
-            ),
-          }));
-          window.setTimeout(() => {
-            const live = videoElementsRef.current.get(id);
-            if (live && live.videoWidth === 0) {
-              void transcodeFileToPlayableUrl(file, id, { isOverlay: true });
-            }
-          }, 550);
-        };
-      }
+      // Immediately auto-fix overlay video clip to universal H.264 MP4 on link
+      void transcodeFileToPlayableUrl(file, id, { isOverlay: true });
     });
 
     setProject((prev) => ({
@@ -4985,6 +4919,12 @@ export default function App() {
             data.durationSec && data.durationSec > 0.5
               ? Number(data.durationSec.toFixed(2))
               : b.durationSec;
+          const rankSrc = (s?: VideoClip['creationSource']) =>
+            s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
+          const shouldUpgradeClock =
+            typeof data.creationEpochMs === 'number' &&
+            (b.creationEpochMs === undefined ||
+              rankSrc(data.creationSource) > rankSrc(b.creationSource));
           return {
             ...b,
             videoUrl: data.url,
@@ -4994,6 +4934,10 @@ export default function App() {
               b.outSec <= 0.5 || b.outSec > safeDur || b.durationSec === 15
                 ? safeDur
                 : b.outSec,
+            gpsLat: b.gpsLat === undefined && typeof data.gpsLat === 'number' ? data.gpsLat : b.gpsLat,
+            gpsLon: b.gpsLon === undefined && typeof data.gpsLon === 'number' ? data.gpsLon : b.gpsLon,
+            creationEpochMs: shouldUpgradeClock ? data.creationEpochMs : b.creationEpochMs,
+            creationSource: shouldUpgradeClock ? data.creationSource : b.creationSource,
             transcoding: false,
           };
         })
@@ -5017,8 +4961,6 @@ export default function App() {
       if (!firstNewId) firstNewId = binId;
       binFileMapRef.current.set(binId, file);
 
-      const lower = file.name.toLowerCase();
-      const needsImmediateTranscode = /\.(mkv|avi|mts|m2ts|insv|360|ts|flv|wmv)$/.test(lower);
       const url = URL.createObjectURL(file);
 
       const placeholderItem: MediaBinItem = {
@@ -5029,51 +4971,18 @@ export default function App() {
         durationSec: 15,
         inSec: 0,
         outSec: 15,
-        transcoding: needsImmediateTranscode,
+        transcoding: true,
         fileSizeBytes: file.size,
       };
       setMediaBin((prev) => [placeholderItem, ...prev]);
 
-      if (needsImmediateTranscode) {
-        void handleTranscodeBinItem(binId, file);
-        return;
-      }
-
-      const probe = document.createElement('video');
-      probe.preload = 'metadata';
-      probe.muted = true;
-      probe.src = url;
-      let resolved = false;
-
-      const timer = window.setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          void handleTranscodeBinItem(binId, file);
-        }
-      }, 2600);
-
-      probe.onerror = () => {
-        window.clearTimeout(timer);
-        if (!resolved) {
-          resolved = true;
-          void handleTranscodeBinItem(binId, file);
-        }
-      };
-
-      probe.onloadedmetadata = async () => {
-        window.clearTimeout(timer);
-        if (resolved) return;
-        resolved = true;
-        const dur = Number.isFinite(probe.duration) && probe.duration > 0.5 ? Number(probe.duration.toFixed(2)) : 15;
-        const syncMeta = await readVideoSyncMetadata(file, dur);
+      // Extract QuickTime ISO date + GPS metadata immediately for FIT & Map sync
+      void readVideoSyncMetadata(file, 15).then((syncMeta) => {
         setMediaBin((prev) =>
           prev.map((b) =>
             b.id === binId
               ? {
                   ...b,
-                  durationSec: dur,
-                  inSec: 0,
-                  outSec: dur,
                   creationEpochMs: syncMeta.creationEpochMs,
                   creationSource: syncMeta.creationSource,
                   gpsLat: syncMeta.gpsLat,
@@ -5082,16 +4991,16 @@ export default function App() {
               : b
           )
         );
-        if (probe.videoWidth === 0) {
-          void handleTranscodeBinItem(binId, file);
-        }
-      };
+      });
+
+      // Immediately auto-fix format to universal H.264 MP4 on link
+      void handleTranscodeBinItem(binId, file);
     });
 
     if (firstNewId) {
       setActiveSourceBinId(firstNewId);
       setShowSourceMonitor(true);
-      notify(`Loaded ${fileArr.length} clip${fileArr.length > 1 ? 's' : ''} into Source Monitor — scrub & mark In/Out before adding to timeline.`);
+      notify(`Loaded ${fileArr.length} clip${fileArr.length > 1 ? 's' : ''} into Source Monitor — auto-fixing format to H.264 MP4…`);
     }
   };
 
@@ -5124,11 +5033,18 @@ export default function App() {
     const trimEnd = Math.max(trimStart + 0.2, Math.min(item.durationSec, item.outSec));
 
     if (item.sourceType === 'file' && item.videoUrl) {
-      const vid = attachVideoElement(clipId, item.videoUrl);
       const rawFile = binFileMapRef.current.get(item.id);
       if (rawFile) {
         rawFileMapRef.current.set(clipId, rawFile);
-        watchClipPlayability(clipId, rawFile, vid);
+      }
+      const alreadyFixed = item.videoUrl.includes('/api/preview-media/');
+      if (alreadyFixed) {
+        transcodedClipSetRef.current.add(clipId);
+        attachVideoElement(clipId, item.videoUrl);
+      } else if (rawFile) {
+        void transcodeFileToPlayableUrl(rawFile, clipId);
+      } else {
+        attachVideoElement(clipId, item.videoUrl);
       }
     }
 
@@ -5947,29 +5863,44 @@ export default function App() {
     const list = saveProjectToLibrary(project);
     setSavedProjects(list);
     saveAutosaveProject(project);
+    void saveProjectRide(project.id, ride, ghostRide);
+    void saveAutosaveRide(ride, project.id, ghostRide);
     setLastAutosaveLabel('just now');
     setFileMenuOpen(false);
-    notify(`Saved project "${project.name}" locally.`);
+    notify(`Saved project "${project.name}" locally (including ${ride.sourceFormat} telemetry).`);
   };
 
   const handleSaveProjectAsFile = () => {
     const list = saveProjectToLibrary(project);
     setSavedProjects(list);
     saveAutosaveProject(project);
+    void saveProjectRide(project.id, ride, ghostRide);
+    void saveAutosaveRide(ride, project.id, ghostRide);
     setLastAutosaveLabel('just now');
-    exportProjectFile(project);
+    exportProjectFile(project, ride, ghostRide);
     setFileMenuOpen(false);
     notify(`Saved project file: ${project.name}.velostudio.json`);
   };
 
   const handleOpenProjectFile = async (file: File) => {
     try {
-      const parsed = JSON.parse(await file.text()) as StudioProject;
+      const parsed = JSON.parse(await file.text()) as PersistedProjectBundle;
       if (!parsed || !Array.isArray(parsed.clips) || !parsed.hud) {
         throw new Error('Invalid project file.');
       }
+      const { savedRide, savedGhostRide, ...projOnly } = parsed;
       setIsPlaying(false);
-      setProject(hydrateProject(parsed));
+      setProject(hydrateProject(projOnly));
+      if (savedRide && Array.isArray(savedRide.samples) && savedRide.samples.length > 0) {
+        setRide(savedRide);
+        void saveAutosaveRide(savedRide, projOnly.id, savedGhostRide ?? null);
+      } else {
+        const stored = await loadProjectRide(projOnly.id);
+        if (stored.ride) setRide(stored.ride);
+      }
+      if (savedGhostRide && Array.isArray(savedGhostRide.samples) && savedGhostRide.samples.length > 0) {
+        setGhostRide(savedGhostRide);
+      }
       setPlayheadSec(0);
       setSelection(null);
       setProjectClosed(false);
@@ -5983,6 +5914,14 @@ export default function App() {
   const handleOpenSavedProject = (proj: StudioProject) => {
     setIsPlaying(false);
     setProject(hydrateProject(proj));
+    void loadProjectRide(proj.id).then(({ ride: storedRide, ghostRide: storedGhost }) => {
+      if (storedRide && storedRide.sourceFormat !== 'DEMO') {
+        setRide(storedRide);
+      }
+      if (storedGhost && storedGhost.sourceFormat !== 'DEMO') {
+        setGhostRide(storedGhost);
+      }
+    });
     setPlayheadSec(0);
     setSelection(null);
     setProjectClosed(false);
@@ -5996,6 +5935,7 @@ export default function App() {
       const list = saveProjectToLibrary(project);
       setSavedProjects(list);
       saveAutosaveProject(project);
+      void saveProjectRide(project.id, ride, ghostRide);
       setLastAutosaveLabel('just now');
     }
     setIsPlaying(false);
@@ -6284,6 +6224,26 @@ export default function App() {
           >
             <Plus className="h-3.5 w-3.5" />
             New Ride
+          </button>
+          <button
+            disabled={projectClosed}
+            onClick={() => {
+              setRideSyncStudioClipId(selection?.kind === 'clip' ? selection.id : null);
+              setRideSyncStudioOpen(true);
+            }}
+            title="Open visual FIT & Route Map Sync Studio to lock every clip onto its exact road & speed"
+            className="relative flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 hover:text-white disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Compass className="h-3.5 w-3.5 text-amber-300" />
+            Sync .FIT
+            {(ride.sourceFormat === 'DEMO' ||
+              project.clips.some(
+                (c) =>
+                  c.sourceType === 'file' &&
+                  (!c.syncSource || c.syncSource === 'spread' || c.syncSource === 'peak')
+              )) && (
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
+            )}
           </button>
           <button
             onClick={() => setTutorialModalOpen(true)}
@@ -6761,6 +6721,11 @@ export default function App() {
             setProject((prev) => ({ ...prev, syncOffsetMs: ms }))
           }
           onAutoSyncByClock={handleAutoSyncByClock}
+          onImportTelemetryFile={(file) => void handleImportTelemetry(file, false)}
+          onOpenRideSyncStudio={(clipId) => {
+            setRideSyncStudioClipId(clipId ?? null);
+            setRideSyncStudioOpen(true);
+          }}
           onSetDriftPin={handleSetDriftPin}
           onClearDriftPins={handleClearDriftPins}
           onMarkLapAtPlayhead={handleMarkLapAtPlayhead}
@@ -6983,6 +6948,54 @@ export default function App() {
           else if (action === 'styles') setLeftTab('styles');
           else if (action === 'transitions') setLeftTab('transitions');
           else if (action === 'export') setExportModalOpen(true);
+        }}
+      />
+
+      <RideSyncStudioModal
+        open={rideSyncStudioOpen}
+        onClose={() => setRideSyncStudioOpen(false)}
+        project={project}
+        ride={ride}
+        initialClipId={rideSyncStudioClipId}
+        onUpdateClip={(clipId, patch) =>
+          setProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+          }))
+        }
+        onShiftAllClips={(deltaSec, excludeClipId) => {
+          const maxRide = Math.max(1, rideRef.current.summary.durationSec);
+          setProject((prev) => {
+            const placements = computeTimelinePlacements(prev.clips).placements;
+            return {
+              ...prev,
+              clips: prev.clips.map((c) => {
+                if (excludeClipId && c.id === excludeClipId) return c;
+                const pl = placements.find((p) => p.clip.id === c.id);
+                const base =
+                  typeof c.rideStartSec === 'number' && Number.isFinite(c.rideStartSec)
+                    ? c.rideStartSec
+                    : pl?.rideStartSec ?? 0;
+                const next = Number(Math.max(0, Math.min(maxRide, base + deltaSec)).toFixed(2));
+                return { ...c, rideStartSec: next, syncSource: 'manual' };
+              }),
+            };
+          });
+          notify(
+            `Shifted all other clips by ${deltaSec > 0 ? '+' : ''}${deltaSec.toFixed(1)}s on the .FIT timeline.`
+          );
+        }}
+        onAutoSyncAll={handleAutoSyncByClock}
+        onImportTelemetryFile={(file) => void handleImportTelemetry(file, false)}
+        onJumpMainPlayheadToClip={(clipId) => {
+          const pl = computeTimelinePlacements(project.clips).placements.find(
+            (p) => p.clip.id === clipId
+          );
+          if (pl) {
+            setPlayheadSec(pl.timelineStartSec + 0.05);
+            setSelection({ kind: 'clip', id: clipId });
+            setRideSyncStudioOpen(false);
+          }
         }}
       />
 

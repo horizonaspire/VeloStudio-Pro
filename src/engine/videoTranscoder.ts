@@ -1,6 +1,10 @@
 export interface TranscodeResult {
   url: string;
   durationSec?: number;
+  creationEpochMs?: number;
+  creationSource?: 'quicktime-iso' | 'mvhd';
+  gpsLat?: number;
+  gpsLon?: number;
 }
 
 interface TranscodeJobStatus {
@@ -10,6 +14,10 @@ interface TranscodeJobStatus {
   message?: string;
   url?: string;
   durationSec?: number;
+  creationEpochMs?: number;
+  creationSource?: 'quicktime-iso' | 'mvhd';
+  gpsLat?: number;
+  gpsLon?: number;
   error?: string;
 }
 
@@ -191,7 +199,14 @@ export async function uploadAndTranscodeVideo(
 
     // Backwards-compatible: if server already completed synchronously and returned url
     if (finishData.url && (!finishData.status || finishData.status === 'done')) {
-      return { url: finishData.url, durationSec: finishData.durationSec };
+      return {
+        url: finishData.url,
+        durationSec: finishData.durationSec,
+        creationEpochMs: finishData.creationEpochMs,
+        creationSource: finishData.creationSource,
+        gpsLat: finishData.gpsLat,
+        gpsLon: finishData.gpsLon,
+      };
     }
 
     if (finishData.status === 'error') {
@@ -229,7 +244,14 @@ export async function uploadAndTranscodeVideo(
       const job = (await statusRes.json()) as TranscodeJobStatus;
 
       if (job.status === 'done' && job.url) {
-        return { url: job.url, durationSec: job.durationSec };
+        return {
+          url: job.url,
+          durationSec: job.durationSec,
+          creationEpochMs: job.creationEpochMs,
+          creationSource: job.creationSource,
+          gpsLat: job.gpsLat,
+          gpsLon: job.gpsLon,
+        };
       }
       if (job.status === 'error') {
         throw new Error(job.error || 'FFmpeg could not convert this video clip.');

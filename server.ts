@@ -60,14 +60,79 @@ function pruneOldCacheFiles() {
   }
 }
 
+interface FfmpegContainerMetadata {
+  creationEpochMs?: number;
+  creationSource?: 'quicktime-iso' | 'mvhd';
+  gpsLat?: number;
+  gpsLon?: number;
+}
+
+function parseIsoTimestampMs(raw: string): number | null {
+  const normalized = raw.trim().replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms) || ms < 1_104_537_600_000 || ms > 2_366_841_600_000) return null;
+  return ms;
+}
+
+function parseFfmpegContainerMetadata(stderrHead: string): FfmpegContainerMetadata {
+  const out: FfmpegContainerMetadata = {};
+
+  // Priority 1: Apple QuickTime timezone-aware creationdate
+  const qtDateMatch = stderrHead.match(
+    /com\.apple\.quicktime\.creationdate\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i
+  );
+  if (qtDateMatch) {
+    const ms = parseIsoTimestampMs(qtDateMatch[1].replace(' ', 'T'));
+    if (ms !== null) {
+      out.creationEpochMs = ms;
+      out.creationSource = 'quicktime-iso';
+    }
+  }
+
+  // Priority 2: Container creation_time (mvhd / matroska / mp4)
+  if (!out.creationEpochMs) {
+    const ctMatch = stderrHead.match(
+      /\bcreation_time\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i
+    );
+    if (ctMatch) {
+      const ms = parseIsoTimestampMs(ctMatch[1].replace(' ', 'T'));
+      if (ms !== null) {
+        out.creationEpochMs = ms;
+        out.creationSource = 'mvhd';
+      }
+    }
+  }
+
+  // GPS coordinates from com.apple.quicktime.location.ISO6709 or location / location-eng
+  const locMatch = stderrHead.match(
+    /(?:com\.apple\.quicktime\.location\.ISO6709|location(?:-eng)?)\s*:\s*([+-]\d{1,2}\.\d{3,8})([+-]\d{1,3}\.\d{3,8})/i
+  );
+  if (locMatch) {
+    const lat = parseFloat(locMatch[1]);
+    const lon = parseFloat(locMatch[2]);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      Math.abs(lat) <= 90 &&
+      Math.abs(lon) <= 180 &&
+      (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001)
+    ) {
+      out.gpsLat = lat;
+      out.gpsLon = lon;
+    }
+  }
+
+  return out;
+}
+
 async function runFfmpegTranscode(
   inputPath: string,
   outputPath: string,
   onProgress?: (pct: number) => void
-): Promise<{ durationSec: number }> {
+): Promise<{ durationSec: number } & FfmpegContainerMetadata> {
   await acquireServerFfmpegSlot();
   try {
-    return await new Promise<{ durationSec: number }>((resolve, reject) => {
+    return await new Promise<{ durationSec: number } & FfmpegContainerMetadata>((resolve, reject) => {
       // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
       // Orientation-aware 1080p cap: Landscape 4K -> 1920x1080, Portrait 4K (iPhone 9:16) -> 1080x1920
       // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and normalizes 10-bit HDR MOV/HEVC
@@ -111,12 +176,16 @@ async function runFfmpegTranscode(
       ];
 
       const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderrHead = '';
       let stderrTail = '';
       let parsedDurationSec = 0;
       let lastReportedPct = -1;
 
       proc.stderr.on('data', (chunk) => {
         const text = chunk.toString();
+        if (stderrHead.length < 16384) {
+          stderrHead += text;
+        }
         stderrTail = (stderrTail + text).slice(-6000);
 
         if (parsedDurationSec === 0) {
@@ -153,7 +222,8 @@ async function runFfmpegTranscode(
             durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
           }
         }
-        resolve({ durationSec });
+        const meta = parseFfmpegContainerMetadata(stderrHead);
+        resolve({ durationSec, ...meta });
       });
     });
   } finally {
@@ -612,6 +682,10 @@ async function startServer() {
     message: string;
     url?: string;
     durationSec?: number;
+    creationEpochMs?: number;
+    creationSource?: 'quicktime-iso' | 'mvhd';
+    gpsLat?: number;
+    gpsLon?: number;
     error?: string;
     updatedAt: number;
   };
@@ -727,7 +801,7 @@ async function startServer() {
         job.message = 'Converting MOV/HEVC → H.264 MP4…';
         job.updatedAt = Date.now();
 
-        const { durationSec } = await runFfmpegTranscode(
+        const transcodeOut = await runFfmpegTranscode(
           session.inputPath,
           session.outputPath,
           (pct) => {
@@ -743,7 +817,11 @@ async function startServer() {
         job.progressPct = 100;
         job.message = 'Conversion complete';
         job.url = `/api/preview-media/${jobId}.mp4`;
-        job.durationSec = durationSec;
+        job.durationSec = transcodeOut.durationSec;
+        job.creationEpochMs = transcodeOut.creationEpochMs;
+        job.creationSource = transcodeOut.creationSource;
+        job.gpsLat = transcodeOut.gpsLat;
+        job.gpsLon = transcodeOut.gpsLon;
         job.updatedAt = Date.now();
       } catch (err) {
         fs.unlink(session.inputPath, () => {});
