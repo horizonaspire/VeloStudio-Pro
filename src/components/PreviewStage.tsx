@@ -5,6 +5,8 @@ import {
   ChevronLast,
   Columns2,
   Crosshair,
+  Eye,
+  EyeOff,
   Frame,
   Maximize2,
   Minimize2,
@@ -77,6 +79,10 @@ interface PreviewStageProps {
   onCaptureThumbnail: () => void;
   showSourceMonitor: boolean;
   onToggleSourceMonitor: () => void;
+  previewPausedForExport?: boolean;
+  exportProgress?: number;
+  exportStatus?: string;
+  onTogglePreviewDuringExport?: () => void;
 }
 
 function formatTimecode(sec: number): string {
@@ -117,6 +123,10 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   onCaptureThumbnail,
   showSourceMonitor,
   onToggleSourceMonitor,
+  previewPausedForExport = false,
+  exportProgress = 0,
+  exportStatus = '',
+  onTogglePreviewDuringExport,
 }) => {
   const stageContainerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -131,7 +141,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     !project.hud.customStyleId && project.hud.styleId >= 76 && project.hud.styleId <= 80;
 
   useEffect(() => {
-    if (!isAnimatedRadialHud || isPlaying) return;
+    if (!isAnimatedRadialHud || isPlaying || previewPausedForExport) return;
     let rafId = 0;
     let lastTs = performance.now();
     let accum = 0;
@@ -148,7 +158,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isAnimatedRadialHud, isPlaying]);
+  }, [isAnimatedRadialHud, isPlaying, previewPausedForExport]);
 
   // Smooth 60fps Fade & Slide Transition State for HUD Metric Widgets (on toggle or HUD style switch)
   const ALL_WIDGET_KEYS: WidgetKey[] = [
@@ -351,8 +361,9 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     void preloadRideOverviewTiles(ride, project.hud.mapLayer, 780, 210);
   }, [ride, project.hud.mapLayer]);
 
-  // Main 4K Canvas Draw Loop
+  // Main 4K Canvas Draw Loop (skipped while previewPausedForExport is active to maximize export speed)
   useEffect(() => {
+    if (previewPausedForExport) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -514,6 +525,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     videoElementsRef,
     rearVideoRef,
     clipStatusMap,
+    previewPausedForExport,
   ]);
 
   // Direct Canvas Pointer Interactions (Place Text/Rider Pin, or Drag Widgets/Text/Trackers)
@@ -784,7 +796,9 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
-          className={`max-h-full max-w-full rounded border border-white/10 shadow-2xl ${
+          className={`max-h-full max-w-full rounded border border-white/10 shadow-2xl transition-opacity ${
+            previewPausedForExport ? 'opacity-10 pointer-events-none' : 'opacity-100'
+          } ${
             activeTool === 'text' || activeTool === 'tracker'
               ? 'cursor-crosshair'
               : 'cursor-grab active:cursor-grabbing'
@@ -794,7 +808,42 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           }}
         />
 
-        {(activeTool === 'text' || activeTool === 'tracker') && (
+        {previewPausedForExport && (
+          <div className="absolute inset-4 flex flex-col items-center justify-center rounded-lg border border-white/10 bg-[#0D1015]/95 p-6 text-center shadow-2xl">
+            <div className="flex h-11 w-11 items-center justify-center rounded-full border border-[#2563EB]/40 bg-[#2563EB]/15 text-[#60A5FA]">
+              <EyeOff className="h-5 w-5" />
+            </div>
+            <div className="mt-3 text-sm font-semibold text-white">
+              Live Preview Turned Off During Rendering
+            </div>
+            <div className="mt-1 max-w-sm text-xs text-slate-400">
+              {exportStatus || 'Rendering frames with full GPU/CPU priority for smoother output…'}
+            </div>
+            <div className="mt-4 w-full max-w-xs space-y-1.5">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full bg-[#2563EB] transition-all duration-150"
+                  style={{ width: `${Math.min(100, Math.round(exportProgress * 100))}%` }}
+                />
+              </div>
+              <div className="font-mono-tabular text-[11px] font-semibold text-[#60A5FA]">
+                {Math.round(exportProgress * 100)}% complete
+              </div>
+            </div>
+            {onTogglePreviewDuringExport && (
+              <button
+                type="button"
+                onClick={onTogglePreviewDuringExport}
+                className="mt-4 flex items-center gap-1.5 rounded-md border border-white/15 bg-[#181B20] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-white/30 hover:text-white transition-colors"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                Turn Preview Back On
+              </button>
+            )}
+          </div>
+        )}
+
+        {!previewPausedForExport && (activeTool === 'text' || activeTool === 'tracker') && (
           <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded border border-white/15 bg-[#111317]/90 px-3 py-1 text-[11px] font-medium text-slate-100">
             {activeTool === 'text'
               ? 'Click anywhere on the video frame to place a timed text title'

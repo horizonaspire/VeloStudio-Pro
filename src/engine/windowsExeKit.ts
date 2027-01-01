@@ -60,9 +60,9 @@ function sanitizeBranch(raw?: string): string {
 }
 
 /**
- * Generates a bulletproof, CRLF-guaranteed PowerShell-powered 1-Click Installer (v3).
- * Eliminates all Windows cmd.exe LF/block parsing bugs, Program Files EPERM locks,
- * system32 admin path bugs, and electron-builder Access Denied errors.
+ * Generates a bulletproof, CRLF-guaranteed PowerShell-powered 1-Click Installer (v4 GPU).
+ * Automatically detects NVIDIA GPUs, configures system FFmpeg with NVIDIA NVENC hardware encoding,
+ * installs cleanly into %LOCALAPPDATA%\VeloStudioPro (zero admin needed), and creates Desktop shortcuts.
  */
 export async function downloadWindowsDesktopBuilderKit(
   input: string | DesktopKitOptions
@@ -71,7 +71,7 @@ export async function downloadWindowsDesktopBuilderKit(
     typeof input === 'string' ? { appOrigin: input } : input;
 
   const zip = new JSZip();
-  const root = zip.folder('VeloStudioPro-Installer-v3')!;
+  const root = zip.folder('VeloStudioPro-Installer-v4-GPU')!;
 
   const safeOrigin = sanitizeOrigin(opts.appOrigin);
   const isHostedStudioUrl =
@@ -87,17 +87,17 @@ export async function downloadWindowsDesktopBuilderKit(
     '1-Click-Install-VeloStudioPro.bat',
     toCRLF(`@echo off
 cd /d "%~dp0"
-title VeloStudio Pro - 1-Click Installer (v3)
+title VeloStudio Pro - 1-Click GPU Installer (v4)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
 pause
 `)
   );
 
-  // Full PowerShell installer with strict error handling, automatic cleanup, and Desktop/Start Menu shortcuts
+  // Full PowerShell installer with NVIDIA NVENC detection, winget FFmpeg setup, and Desktop/Start Menu shortcuts
   root.file(
     'install.ps1',
     toCRLF(`$ErrorActionPreference = 'Stop'
-$Host.UI.RawUI.WindowTitle = 'VeloStudio Pro - 1-Click Windows Installer (v3)'
+$Host.UI.RawUI.WindowTitle = 'VeloStudio Pro - 1-Click Windows GPU Installer (v4)'
 
 $InstallDir = Join-Path $env:LOCALAPPDATA 'VeloStudioPro'
 $AppDir = Join-Path $InstallDir 'app'
@@ -107,22 +107,36 @@ $DefaultStudioUrl = '${isHostedStudioUrl ? safeOrigin : ''}'
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-Write-Host '==============================================================' -ForegroundColor Cyan
-Write-Host '  VeloStudio Pro - Permanent 1-Click Windows Installer (v3)' -ForegroundColor White
-Write-Host '==============================================================' -ForegroundColor Cyan
+Write-Host '==================================================================' -ForegroundColor Cyan
+Write-Host '  VeloStudio Pro - 1-Click Local Desktop & NVIDIA GPU Installer v4' -ForegroundColor White
+Write-Host '==================================================================' -ForegroundColor Cyan
 Write-Host ''
 Write-Host "  Install folder: $InstallDir" -ForegroundColor Gray
 Write-Host '  (No Administrator needed. Works from any folder.)' -ForegroundColor Gray
+
+# Detect NVIDIA GPU right away
+$NvidiaGpu = $null
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+  try {
+    $gpuOut = (& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null | Select-Object -First 1)
+    if ($gpuOut) {
+      $NvidiaGpu = $gpuOut.Trim()
+      Write-Host "  [GPU DETECTED] NVIDIA: $NvidiaGpu" -ForegroundColor Green
+    }
+  } catch {}
+}
+
 Write-Host ''
 Write-Host 'Choose how you want VeloStudio Pro installed on your PC:' -ForegroundColor White
 Write-Host ''
-Write-Host '  [1] Full Local Install from GitHub (Recommended)' -ForegroundColor Green
-Write-Host '      - Runs 100% locally on your PC with full video transcoding'
+Write-Host '  [1] Full Local Install from GitHub + NVIDIA NVENC GPU Encoding (Recommended)' -ForegroundColor Green
+Write-Host '      - Runs 100% locally on your PC using your NVIDIA GPU & local drivers'
+Write-Host '      - Smooth constant-framerate H.264 MP4 rendering + fast MOV conversion'
 Write-Host '      - Click "Updates" inside the app to pull new versions from GitHub'
 Write-Host ''
-Write-Host '  [2] Instant Studio Desktop App (Fastest - No Node or Git needed)' -ForegroundColor Yellow
+Write-Host '  [2] Instant Studio Desktop App (Cloud Mode - No Node or Git needed)' -ForegroundColor Yellow
 Write-Host '      - Connects straight to your Published AI Studio https:// URL'
-Write-Host '      - Opens as a frameless Desktop App and syncs when you re-publish'
+Write-Host '      - Opens as a frameless Desktop App (uses cloud CPU encoding)'
 Write-Host ''
 
 $mode = (Read-Host 'Type 1 or 2 and press Enter [default: 1]').Trim()
@@ -138,7 +152,7 @@ function Create-Shortcuts {
     $sc.TargetPath = $LauncherBatPath
     $sc.WorkingDirectory = $InstallDir
     $sc.WindowStyle = 7
-    $sc.Description = 'VeloStudio Pro - Road Cycling Telemetry Video Studio'
+    $sc.Description = 'VeloStudio Pro - Road Cycling Telemetry Video Studio (GPU Accelerated)'
     $sc.Save()
   }
 }
@@ -177,7 +191,7 @@ $browsers = @(
 )
 foreach ($b in $browsers) {
   if ($b -and (Test-Path $b)) {
-    Start-Process -FilePath $b -ArgumentList "--app=$appUrl", "--window-size=1440,900"
+    Start-Process -FilePath $b -ArgumentList "--app=$appUrl", "--window-size=1440,900", "--enable-gpu-rasterization", "--ignore-gpu-blocklist"
     exit 0
   }
 }
@@ -195,9 +209,9 @@ Start-Process $appUrl
   exit 0
 }
 
-# Option 1: Full Local Install from GitHub
+# Option 1: Full Local Install from GitHub + NVIDIA NVENC Setup
 Write-Host ''
-Write-Host '--- Setting up Full Local GitHub Installation ---' -ForegroundColor Cyan
+Write-Host '--- Setting up Full Local GPU Installation ---' -ForegroundColor Cyan
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
   Write-Host '[ERROR] Git is not installed yet. Download it from https://git-scm.com/download/win and re-run.' -ForegroundColor Red
@@ -206,6 +220,35 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
   Write-Host '[ERROR] Node.js is not installed yet. Download Node.js LTS from https://nodejs.org and re-run.' -ForegroundColor Red
   exit 1
+}
+
+# Check / configure system FFmpeg with NVIDIA NVENC hardware encoding
+Write-Host ''
+Write-Host '[GPU Check] Checking FFmpeg hardware GPU encoding (NVIDIA NVENC)...' -ForegroundColor Cyan
+$hasSystemFfmpeg = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue)
+$hasNvenc = $false
+if ($hasSystemFfmpeg) {
+  try {
+    $encList = (& ffmpeg -hide_banner -encoders 2>$null | Out-String)
+    if ($encList -match 'h264_nvenc') { $hasNvenc = $true }
+  } catch {}
+}
+
+if ($hasNvenc -and $NvidiaGpu) {
+  Write-Host "  [OK] System FFmpeg + NVIDIA NVENC ready ($NvidiaGpu)!" -ForegroundColor Green
+} elseif ($NvidiaGpu -and (-not $hasNvenc)) {
+  Write-Host "  NVIDIA GPU found ($NvidiaGpu), but system FFmpeg with NVENC is not installed yet." -ForegroundColor Yellow
+  if (Get-Command winget -ErrorAction SilentlyContinue) {
+    $installFf = (Read-Host '  Install full FFmpeg (Gyan.FFmpeg) via winget to unlock NVIDIA NVENC? [Y/n]').Trim()
+    if ([string]::IsNullOrWhiteSpace($installFf) -or $installFf -match '^[yY]') {
+      Write-Host '  Installing Gyan.FFmpeg (hardware NVENC enabled)...' -ForegroundColor Cyan
+      & winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements
+      # Refresh PATH in current PowerShell session so new ffmpeg is immediately visible
+      $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+    }
+  } else {
+    Write-Host '  Tip: Install FFmpeg from https://www.gyan.dev/ffmpeg/builds/ to unlock NVIDIA NVENC.' -ForegroundColor Gray
+  }
 }
 
 $repoInput = $DefaultRepo
@@ -281,7 +324,7 @@ try {
 }
 
 Write-Host ''
-Write-Host '[3/3] Creating Desktop and Start Menu shortcuts...' -ForegroundColor Cyan
+Write-Host '[3/3] Creating GPU-accelerated Desktop and Start Menu shortcuts...' -ForegroundColor Cyan
 
 $localLaunchPs1 = @'
 $AppDir = Join-Path $env:LOCALAPPDATA 'VeloStudioPro\\app'
@@ -321,7 +364,7 @@ $browsers = @(
 )
 foreach ($b in $browsers) {
   if ($b -and (Test-Path $b)) {
-    Start-Process -FilePath $b -ArgumentList "--app=$appUrl", "--window-size=1440,900"
+    Start-Process -FilePath $b -ArgumentList "--app=$appUrl", "--window-size=1440,900", "--enable-gpu-rasterization", "--enable-zero-copy", "--ignore-gpu-blocklist"
     exit 0
   }
 }
@@ -333,11 +376,14 @@ $launcherBat = Write-LaunchWrapper
 Create-Shortcuts -LauncherBatPath $launcherBat
 
 Write-Host ''
-Write-Host '==============================================================' -ForegroundColor Green
-Write-Host '  [SUCCESS] VeloStudio Pro is permanently installed!' -ForegroundColor Green
-Write-Host '==============================================================' -ForegroundColor Green
+Write-Host '==================================================================' -ForegroundColor Green
+Write-Host '  [SUCCESS] VeloStudio Pro is permanently installed on your PC!' -ForegroundColor Green
+Write-Host '==================================================================' -ForegroundColor Green
 Write-Host '  - Desktop shortcut created: "VeloStudio Pro"' -ForegroundColor White
 Write-Host '  - Start Menu shortcut created: "VeloStudio Pro"' -ForegroundColor White
+if ($NvidiaGpu) {
+  Write-Host "  - Local NVIDIA GPU Ready: $NvidiaGpu (NVENC auto-detected in Export)" -ForegroundColor Green
+}
 Write-Host '  - To update later: click "Updates" -> "Pull & Update from GitHub"' -ForegroundColor White
 Write-Host ''
 Write-Host 'Launching VeloStudio Pro now...' -ForegroundColor Cyan
@@ -385,32 +431,35 @@ fi
 
 cd "$APP_DIR"
 npm install --no-audit --no-fund --legacy-peer-deps
-echo "Starting VeloStudio Pro at http://localhost:3000 ..."
+echo "Starting VeloStudio Pro at http://localhost:3000 (Hardware GPU / NVENC / VideoToolbox auto-detected) ..."
 (sleep 3 && (open "http://localhost:3000" 2>/dev/null || xdg-open "http://localhost:3000" 2>/dev/null || true)) &
 npm run dev
 `
   );
 
   root.file(
-    'README-INSTALL-V3.txt',
-    toCRLF(`VeloStudio Pro — Permanent 1-Click Installer (v3)
-=================================================
+    'README-INSTALL-V4-GPU.txt',
+    toCRLF(`VeloStudio Pro — Local Desktop & NVIDIA NVENC GPU Installer (v4)
+================================================================
 
-HOW TO INSTALL ON WINDOWS:
---------------------------
-1. Unzip this folder anywhere and double-click "1-Click-Install-VeloStudioPro.bat".
+HOW TO INSTALL LOCALLY ON WINDOWS WITH NVIDIA NVENC HARDWARE ENCODING:
+----------------------------------------------------------------------
+1. First push your VeloStudio Pro project to GitHub (using the GitHub icon in AI Studio).
+2. Unzip this folder anywhere and double-click "1-Click-Install-VeloStudioPro.bat".
    (No Administrator rights needed!)
-2. Choose:
-   [1] Full Local Install from GitHub (accepts "owner/repo" OR full https://github.com/... link)
-   [2] Instant Studio Desktop App (paste your Published AI Studio https:// URL — zero Node/Git needed!)
-3. A "VeloStudio Pro" shortcut is automatically placed on your Desktop and Start Menu.
-   Double-click it anytime to launch VeloStudio Pro in a clean frameless app window!
+3. Choose Option [1] Full Local Install from GitHub + NVIDIA NVENC:
+   - Detects your NVIDIA GPU automatically via nvidia-smi.
+   - Offers 1-click installation of system FFmpeg (Gyan.FFmpeg via winget) to unlock NVIDIA NVENC (h264_nvenc).
+   - Installs VeloStudio Pro locally into %LOCALAPPDATA%\\VeloStudioPro\\app.
+   - Places a "VeloStudio Pro" shortcut on your Desktop & Start Menu.
+4. Double-click "VeloStudio Pro" on your Desktop anytime:
+   - Starts the local Node + FFmpeg NVENC server on http://localhost:3000.
+   - Opens VeloStudio Pro in a clean, GPU-accelerated frameless desktop window.
+   - Open Export -> you will see a green "NVIDIA NVENC Hardware Ready" badge!
 
 HOW TO UPDATE LATER:
 --------------------
-- Click "Updates" in the top bar of VeloStudio Pro:
-  * GitHub mode: "Pull & Update from GitHub" pulls new commits and reloads automatically.
-  * Studio mode: "Sync & Update from Studio" loads your latest published AI Studio build.
+- Click "Updates" in the top bar -> "Pull & Update from GitHub", OR double-click "Update-VeloStudioPro.bat".
 `)
   );
 
@@ -418,7 +467,7 @@ HOW TO UPDATE LATER:
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'VeloStudioPro-Installer-v3.zip';
+  a.download = 'VeloStudioPro-Installer-v4-GPU.zip';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

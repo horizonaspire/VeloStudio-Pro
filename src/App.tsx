@@ -43,6 +43,7 @@ import {
   type ClipTranscodeStatus,
 } from './engine/stageCompositor';
 import { uploadAndTranscodeVideo } from './engine/videoTranscoder';
+import { renderTimelineAudioToWav } from './engine/offlineAudioRenderer';
 import {
   deleteCustomPreset,
   deleteSavedProject,
@@ -358,7 +359,9 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState('Preparing compositor...');
+  const [disablePreviewDuringRender, setDisablePreviewDuringRender] = useState(true);
   const exportCancelRef = useRef(false);
+  const activeRenderJobIdRef = useRef<string | null>(null);
 
   // Media elements, DOM-mounted hidden video pool (prevents Chromium decode throttling) & shared Web Audio graph
   const videoPoolRef = useRef<HTMLDivElement | null>(null);
@@ -5363,18 +5366,92 @@ export default function App() {
     }
   };
 
-  // =================== DIRECT CLIENT-SIDE VIDEO + MIXED AUDIO EXPORT ENGINE ===================
-  const handleStartExport = async (opts: ExportOptions) => {
-    if (typeof MediaRecorder === 'undefined') {
-      notify('MediaRecorder is unavailable in this browser. Try Chrome or Edge on desktop.');
+  // =================== FRAME-ACCURATE CFR HARDWARE MP4 & BROWSER EXPORT ENGINE ===================
+  const seekVideoToExactTime = async (vEl: HTMLVideoElement, targetSec: number): Promise<void> => {
+    if (!vEl || vEl.readyState < 1) return;
+    const dur = Number.isFinite(vEl.duration) && vEl.duration > 0 ? vEl.duration : targetSec + 1;
+    const clamped = Math.max(0, Math.min(Math.max(0, dur - 0.01), targetSec));
+    if (!vEl.paused) {
+      try {
+        vEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (Math.abs(vEl.currentTime - clamped) <= 0.002 && vEl.readyState >= 2) {
       return;
     }
 
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        vEl.removeEventListener('seeked', onSeeked);
+        vEl.removeEventListener('error', done);
+        resolve();
+      };
+      const onSeeked = () => {
+        // Allow one micro-tick / decoded frame presentation if available
+        if (typeof (vEl as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }).requestVideoFrameCallback === 'function' && vEl.readyState < 2) {
+          (vEl as HTMLVideoElement & { requestVideoFrameCallback: (cb: () => void) => number }).requestVideoFrameCallback(() => done());
+        } else {
+          done();
+        }
+      };
+      const timer = window.setTimeout(done, 280);
+      vEl.addEventListener('seeked', onSeeked, { once: true });
+      vEl.addEventListener('error', done, { once: true });
+      try {
+        vEl.currentTime = clamped;
+      } catch {
+        done();
+      }
+    });
+  };
+
+  const canvasToJpegBytes = (canvas: HTMLCanvasElement, quality = 0.93): Promise<Uint8Array> =>
+    new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            reject(new Error('Could not encode video frame from canvas.'));
+            return;
+          }
+          blob
+            .arrayBuffer()
+            .then((ab) => resolve(new Uint8Array(ab)))
+            .catch(reject);
+        },
+        'image/jpeg',
+        quality
+      );
+    });
+
+  const packJpegFrameBatch = (frames: Uint8Array[]): Uint8Array => {
+    let totalBytes = 0;
+    for (const f of frames) totalBytes += 4 + f.byteLength;
+    const out = new Uint8Array(totalBytes);
+    const view = new DataView(out.buffer);
+    let offset = 0;
+    for (const f of frames) {
+      view.setUint32(offset, f.byteLength, false);
+      offset += 4;
+      out.set(f, offset);
+      offset += f.byteLength;
+    }
+    return out;
+  };
+
+  const handleStartExport = async (opts: ExportOptions) => {
     setIsPlaying(false);
+    setDisablePreviewDuringRender(opts.disablePreviewDuringRender);
     setIsExporting(true);
     setExportProgress(0);
-    setExportStatus('Initializing high-DPI video compositor...');
+    setExportStatus('Initializing frame-accurate video compositor...');
     exportCancelRef.current = false;
+    activeRenderJobIdRef.current = null;
 
     const w =
       project.aspectRatio === '9:16'
@@ -5421,6 +5498,8 @@ export default function App() {
       setIsExporting(false);
       return;
     }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     const hasRealAudioSources =
       project.clips.some((c) => c.sourceType === 'file') ||
@@ -5434,7 +5513,448 @@ export default function App() {
     const shouldMuxAudio =
       opts.includeAudio && opts.mode === 'composited' && hasRealAudioSources;
 
-    const canvasStream = exportCanvas.captureStream(opts.fps);
+    const exportCards = computeSequenceCardsLayout(project, totalDurationSec, {
+      enableIntro: opts.mode === 'composited' && Boolean(project.introSlate?.enabled),
+      enableMvr: opts.mode === 'composited' && Boolean(project.mvrCard?.enabled),
+      enableOutro: opts.includeOutro && opts.mode === 'composited',
+    });
+    const exportIntroDur = exportCards.introDur;
+    const exportMvrDur = exportCards.mvrDur;
+    const exportMvrStart = exportCards.mvrStartSec;
+    const exportMvrEnd = exportCards.mvrEndSec;
+    const exportOutroDur = exportCards.outroDur;
+    const exportOutroStart = exportCards.outroStartSec;
+    const exportOutroEnd = exportCards.outroEndSec;
+    const totalRenderSec = exportCards.fullTimelineSec;
+    const totalFrames = Math.max(1, Math.ceil(totalRenderSec * opts.fps));
+
+    const suffix =
+      opts.mode === 'transparent-alpha'
+        ? 'AlphaHUD'
+        : opts.mode === 'chroma-key'
+        ? 'ChromaHUD'
+        : project.aspectRatio.replace(':', 'x');
+    const baseFileName = `${project.name.replace(/[^a-z0-9-_]+/gi, '_')}_${suffix}`;
+
+    const drawCompositedFrameAt = (tSec: number) => {
+      const inIntroSlate = exportIntroDur > 0 && tSec < exportIntroDur;
+      const inOutro =
+        exportOutroDur > 0 && tSec >= exportOutroStart && tSec <= exportOutroEnd;
+      const inMvrCard =
+        !inOutro && exportMvrDur > 0 && tSec >= exportMvrStart && tSec <= exportMvrEnd;
+      const rawRideSec = tSec - exportIntroDur;
+      const vidTime = Math.max(0, Math.min(rawRideSec, totalDurationSec));
+      const activeP =
+        rawRideSec >= 0
+          ? placements.find(
+              (pl) => rawRideSec >= pl.timelineStartSec && rawRideSec < pl.timelineEndSec
+            )
+          : undefined;
+
+      if (inIntroSlate && project.introSlate) {
+        renderIntroSlateCard(
+          ctx,
+          w,
+          h,
+          ride,
+          project.hud,
+          project.introSlate,
+          Math.min(1, tSec / exportIntroDur)
+        );
+        return;
+      }
+
+      renderVideoTrack({
+        ctx,
+        width: w,
+        height: h,
+        timelineSec: rawRideSec,
+        clips: project.clips,
+        v1Visible: project.trackMeta.v1Visible,
+        videoElements: videoElementsRef.current,
+        chromaKeyMode: opts.mode === 'chroma-key',
+        transparentMode: opts.mode === 'transparent-alpha',
+      });
+
+      if (inMvrCard && project.mvrCard) {
+        renderMostValuableRiderCard(
+          ctx,
+          w,
+          h,
+          ride,
+          project.hud,
+          project.mvrCard,
+          Math.min(1, Math.max(0, (tSec - exportMvrStart) / exportMvrDur))
+        );
+      } else if (inOutro) {
+        renderOutroCard(
+          ctx,
+          w,
+          h,
+          ride,
+          project.hud,
+          Math.min(1, Math.max(0, (tSec - exportOutroStart) / exportOutroDur)),
+          project.outroCard
+        );
+      } else {
+        const hasActiveV1Clip = Boolean(activeP);
+
+        renderOverlayVideos({
+          ctx,
+          width: w,
+          height: h,
+          timelineSec: rawRideSec,
+          overlayVideos: project.overlayVideoClips,
+          videoElements: videoElementsRef.current,
+          v1Visible: project.trackMeta.v1Visible,
+          chromaKeyMode: opts.mode === 'chroma-key',
+          transparentMode: opts.mode === 'transparent-alpha',
+        });
+
+        if (hasActiveV1Clip) {
+          const evalSample = evaluateTelemetryAtTimelineTime(
+            vidTime,
+            project.clips,
+            ride,
+            project.hud.showGhostComparison ? ghostRide : null,
+            project.syncOffsetMs,
+            project.hud.smoothingSec,
+            project.hud.privacyZoneMeters,
+            project.driftPins,
+            project.customLapMarkersSec,
+            {
+              riderWeightKg: project.hud.riderWeightKg,
+              cleanSensorGlitches: project.hud.cleanSensorGlitches,
+              segments: project.segments,
+              hudFadeRanges: project.hudFadeRanges,
+            }
+          );
+
+          renderRearCamPip({
+            ctx,
+            width: w,
+            height: h,
+            timelineSec: vidTime,
+            rearCam: project.rearCam,
+            rearVideoEl: rearVideoRef.current,
+            chromaKeyMode: opts.mode === 'chroma-key',
+            transparentMode: opts.mode === 'transparent-alpha',
+          });
+
+          renderHudLayer({
+            ctx,
+            width: w,
+            height: h,
+            aspectRatio: project.aspectRatio,
+            timelineSec: vidTime,
+            ride,
+            evaluated: evalSample,
+            hud: project.hud,
+            customStyle: activeCustomStyle,
+            riderTrackers: project.riderTrackers,
+            textOverlays: project.textOverlays,
+            locationWaypoints: project.locationWaypoints,
+            groupRiders: project.groupRiders,
+            sponsorPopups: project.sponsorPopups,
+            v2Visible: project.trackMeta.v2Visible,
+            v3Visible: project.trackMeta.v3Visible,
+            selectedItem: null,
+            isExporting: true,
+            totalDurationSec,
+          });
+        }
+
+        renderGraphicOverlays({
+          ctx,
+          width: w,
+          height: h,
+          timelineSec: rawRideSec,
+          graphics: project.graphicOverlays,
+          v3Visible: project.trackMeta.v3Visible,
+        });
+      }
+    };
+
+    if (exportIntroDur > 0 || exportOutroDur > 0) {
+      setExportStatus('Loading detailed ride map tiles for Intro & Outro...');
+      await preloadRideOverviewTiles(
+        ride,
+        project.hud.mapLayer,
+        Math.round(w * 0.78),
+        Math.round(h * 0.32)
+      );
+    }
+
+    // ============ PATH A: FRAME-ACCURATE CONSTANT-FRAMERATE HARDWARE MP4 (NVIDIA NVENC / FFmpeg) ============
+    const wantsHardwareCfrMp4 =
+      opts.mode !== 'transparent-alpha' && opts.encoder !== 'browser';
+
+    if (wantsHardwareCfrMp4) {
+      let jobId: string | null = null;
+      let encoderLabel = 'CFR H.264 MP4';
+      let canUseServerRender = false;
+
+      try {
+        const bitrateMbps =
+          opts.resolution === '4k' ? 35 : opts.fps === 60 ? 22 : 16;
+        const startResp = await fetch('/api/render-export/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            width: w,
+            height: h,
+            fps: opts.fps,
+            encoder: opts.encoder,
+            bitrateMbps,
+            fileName: `${baseFileName}.mp4`,
+          }),
+        });
+        if (startResp.ok) {
+          const started = (await startResp.json()) as {
+            jobId: string;
+            encoderLabel: string;
+            gpuName?: string | null;
+          };
+          jobId = started.jobId;
+          activeRenderJobIdRef.current = jobId;
+          encoderLabel = started.gpuName
+            ? `${started.encoderLabel} · ${started.gpuName}`
+            : started.encoderLabel;
+          canUseServerRender = true;
+        }
+      } catch {
+        canUseServerRender = false;
+      }
+
+      if (canUseServerRender && jobId) {
+        try {
+          // Pause all media elements so deterministic exact-frame stepping never fights real-time clocks
+          videoElementsRef.current.forEach((v) => {
+            if (!v.paused) v.pause();
+          });
+          if (rearVideoRef.current && !rearVideoRef.current.paused) {
+            rearVideoRef.current.pause();
+          }
+          if (musicAudioRef.current && !musicAudioRef.current.paused) {
+            musicAudioRef.current.pause();
+          }
+          extraAudioElsRef.current.forEach((a) => {
+            if (!a.paused) a.pause();
+          });
+
+          // Pre-render sample-accurate offline mixed audio WAV in background before finalizing
+          let audioUploadPromise: Promise<void> | null = null;
+          if (shouldMuxAudio) {
+            const capturedJobId = jobId;
+            setExportStatus(`Mixing sample-accurate soundtrack (${encoderLabel})...`);
+            audioUploadPromise = (async () => {
+              const wavBlob = await renderTimelineAudioToWav(project, totalDurationSec, {
+                includeIntro: opts.mode === 'composited' && Boolean(project.introSlate?.enabled),
+                includeMvr: opts.mode === 'composited' && Boolean(project.mvrCard?.enabled),
+                includeOutro: opts.includeOutro && opts.mode === 'composited',
+              });
+              if (wavBlob && !exportCancelRef.current) {
+                await fetch(`/api/render-export/${capturedJobId}/audio`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'audio/wav' },
+                  body: wavBlob,
+                });
+              }
+            })().catch(() => {
+              // Non-fatal: continue video render even if audio mix couldn't decode an unsupported track
+            });
+          }
+
+          setExportStatus(`Encoding ${w}×${h} @ ${opts.fps}fps CFR (${encoderLabel})...`);
+
+          const BATCH_SIZE = opts.resolution === '4k' ? 4 : 8;
+          let frameBatch: Uint8Array[] = [];
+          let inFlightUpload: Promise<void> = Promise.resolve();
+
+          const flushBatch = (batchToSend: Uint8Array[]) => {
+            if (batchToSend.length === 0 || !jobId) return;
+            const packed = packJpegFrameBatch(batchToSend);
+            const targetJobId = jobId;
+            const prevUpload = inFlightUpload;
+            inFlightUpload = prevUpload.then(async () => {
+              if (exportCancelRef.current) return;
+              const r = await fetch(`/api/render-export/${targetJobId}/frames`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: new Blob([packed.buffer as ArrayBuffer], {
+                  type: 'application/octet-stream',
+                }),
+              });
+              if (!r.ok) {
+                const errJson = await r.json().catch(() => ({}));
+                throw new Error(errJson.error || `Frame encode error (HTTP ${r.status})`);
+              }
+            });
+          };
+
+          for (let f = 0; f < totalFrames; f++) {
+            if (exportCancelRef.current) break;
+
+            const tSec = Math.min(totalRenderSec, f / opts.fps);
+            const inIntroSlate = exportIntroDur > 0 && tSec < exportIntroDur;
+            const inOutro =
+              exportOutroDur > 0 && tSec >= exportOutroStart && tSec <= exportOutroEnd;
+            const inMvrCard =
+              !inOutro && exportMvrDur > 0 && tSec >= exportMvrStart && tSec <= exportMvrEnd;
+            const inSlateOrEndCard = inIntroSlate || inMvrCard || inOutro;
+            const rawRideSec = tSec - exportIntroDur;
+            const vidTime = Math.max(0, Math.min(rawRideSec, totalDurationSec));
+
+            // Await exact decoded video frames for every active video element (eliminates choppiness!)
+            if (!inSlateOrEndCard) {
+              const seekPromises: Promise<void>[] = [];
+              const activeP =
+                rawRideSec >= 0
+                  ? placements.find(
+                      (pl) => rawRideSec >= pl.timelineStartSec && rawRideSec < pl.timelineEndSec
+                    )
+                  : undefined;
+
+              if (activeP) {
+                const mainVid = videoElementsRef.current.get(activeP.clip.id);
+                if (mainVid) {
+                  const targetSrc =
+                    activeP.clip.trimStartSec +
+                    (vidTime - activeP.timelineStartSec) * activeP.clip.speedMultiplier;
+                  seekPromises.push(seekVideoToExactTime(mainVid, targetSrc));
+                }
+              }
+
+              for (const ovClip of project.overlayVideoClips ?? []) {
+                if (vidTime >= ovClip.startTimeSec && vidTime <= ovClip.endTimeSec) {
+                  const ovEl = videoElementsRef.current.get(ovClip.id);
+                  if (ovEl) {
+                    const targetSrc = ovClip.trimStartSec + (vidTime - ovClip.startTimeSec);
+                    seekPromises.push(seekVideoToExactTime(ovEl, targetSrc));
+                  }
+                }
+              }
+
+              const rearEl = rearVideoRef.current;
+              if (
+                rearEl &&
+                project.rearCam?.enabled &&
+                project.rearCam.sourceType === 'file' &&
+                rearEl.readyState >= 1
+              ) {
+                const rTarget = Math.max(0, vidTime + (project.rearCam.syncOffsetMs ?? 0) / 1000);
+                const bounded =
+                  Number.isFinite(rearEl.duration) && rearEl.duration > 0
+                    ? rTarget % rearEl.duration
+                    : rTarget;
+                seekPromises.push(seekVideoToExactTime(rearEl, bounded));
+              }
+
+              if (seekPromises.length > 0) {
+                await Promise.all(seekPromises);
+              }
+            }
+
+            drawCompositedFrameAt(tSec);
+
+            const jpegBytes = await canvasToJpegBytes(exportCanvas, opts.resolution === '4k' ? 0.91 : 0.93);
+            frameBatch.push(jpegBytes);
+
+            if (frameBatch.length >= BATCH_SIZE) {
+              const toSend = frameBatch;
+              frameBatch = [];
+              // Wait for previous upload before queuing next so memory stays bounded
+              await inFlightUpload;
+              flushBatch(toSend);
+            }
+
+            // Update progress UI smoothly (up to 94% during frame render; final 6% is MP4 mux/finalize)
+            if (f % 2 === 0 || f === totalFrames - 1) {
+              setExportProgress(((f + 1) / totalFrames) * 0.94);
+              setExportStatus(
+                `Frame ${f + 1}/${totalFrames} · ${w}×${h} @ ${opts.fps}fps CFR (${encoderLabel})`
+              );
+            }
+          }
+
+          if (exportCancelRef.current) {
+            await fetch(`/api/render-export/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+            notify('Export cancelled.');
+          } else {
+            if (frameBatch.length > 0) {
+              await inFlightUpload;
+              flushBatch(frameBatch);
+              frameBatch = [];
+            }
+            await inFlightUpload;
+
+            if (audioUploadPromise) {
+              setExportStatus('Finalizing soundtrack mix & muxing into CFR MP4...');
+              setExportProgress(0.96);
+              await audioUploadPromise;
+            } else {
+              setExportStatus('Finalizing Constant Frame Rate MP4...');
+              setExportProgress(0.97);
+            }
+
+            const finResp = await fetch(`/api/render-export/${jobId}/finish`, {
+              method: 'POST',
+            });
+            if (!finResp.ok) {
+              const errData = await finResp.json().catch(() => ({}));
+              throw new Error(errData.error || 'Could not finalize rendered MP4.');
+            }
+            const finData = (await finResp.json()) as {
+              downloadUrl: string;
+              fileName: string;
+              encoderLabel: string;
+              frameCount: number;
+            };
+
+            setExportProgress(1);
+            setExportStatus('Downloading smooth CFR MP4...');
+
+            const a = document.createElement('a');
+            a.href = finData.downloadUrl;
+            a.download = finData.fileName || `${baseFileName}.mp4`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+
+            notify(
+              `Saved smooth ${opts.fps}fps CFR MP4 (${finData.encoderLabel}): ${finData.fileName}`
+            );
+            setExportModalOpen(false);
+          }
+        } catch (err) {
+          if (jobId) {
+            await fetch(`/api/render-export/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+          }
+          notify(
+            err instanceof Error
+              ? `Render failed: ${err.message}`
+              : 'Render failed unexpectedly.'
+          );
+        } finally {
+          activeRenderJobIdRef.current = null;
+          setIsExporting(false);
+          setExportProgress(0);
+        }
+        return;
+      }
+    }
+
+    // ============ PATH B: BROWSER DIRECT CAPTURE (Transparent Alpha VP9 WebM or Browser Fallback) ============
+    if (typeof MediaRecorder === 'undefined') {
+      notify('MediaRecorder is unavailable in this browser. Try Chrome or Edge on desktop.');
+      setIsExporting(false);
+      return;
+    }
+
+    const canvasStream = exportCanvas.captureStream(0);
+    const videoTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & {
+      requestFrame?: () => void;
+    };
     const combinedTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
 
     if (shouldMuxAudio) {
@@ -5443,7 +5963,6 @@ export default function App() {
         if (audioCtx.state === 'suspended') {
           await audioCtx.resume().catch(() => {});
         }
-        // Make sure imported media elements are connected to the shared Web Audio mixer
         videoElementsRef.current.forEach((v) => connectMediaToAudioGraph(v, 'a1'));
         if (musicAudioRef.current && project.audio.musicUrl) {
           connectMediaToAudioGraph(musicAudioRef.current, 'a2');
@@ -5480,10 +5999,10 @@ export default function App() {
       mimeType,
       videoBitsPerSecond:
         opts.resolution === '4k'
-          ? 20_000_000
+          ? 35_000_000
           : opts.resolution === '1080p'
-          ? 9_000_000
-          : 5_000_000,
+          ? 16_000_000
+          : 8_000_000,
     });
 
     const chunks: BlobPart[] = [];
@@ -5491,23 +6010,7 @@ export default function App() {
       if (e.data && e.data.size > 0) chunks.push(e.data);
     };
 
-    const exportCards = computeSequenceCardsLayout(project, totalDurationSec, {
-      enableIntro: opts.mode === 'composited' && Boolean(project.introSlate?.enabled),
-      enableMvr: opts.mode === 'composited' && Boolean(project.mvrCard?.enabled),
-      enableOutro: opts.includeOutro && opts.mode === 'composited',
-    });
-    const exportIntroDur = exportCards.introDur;
-    const exportMvrDur = exportCards.mvrDur;
-    const exportMvrStart = exportCards.mvrStartSec;
-    const exportMvrEnd = exportCards.mvrEndSec;
-    const exportOutroDur = exportCards.outroDur;
-    const exportOutroStart = exportCards.outroStartSec;
-    const exportOutroEnd = exportCards.outroEndSec;
-    const totalRenderSec = exportCards.fullTimelineSec;
     const frameIntervalMs = 1000 / opts.fps;
-    const totalFrames = Math.max(1, Math.ceil(totalRenderSec * opts.fps));
-
-    // Prepare music element if muxing audio (starts when tSec enters [musicStartSec, musicEndSec))
     const musicEl = musicAudioRef.current;
     const exportMusicStart = Math.max(0, project.audio.musicStartSec ?? 0);
     const exportMusicEnd = Math.min(totalRenderSec, project.audio.musicEndSec ?? totalRenderSec);
@@ -5539,26 +6042,17 @@ export default function App() {
         Math.max(0.5, project.audio.a2Volume || 0.85)
       );
     }
+
     const modeLabel =
       opts.mode === 'transparent-alpha'
         ? 'Transparent Alpha'
         : opts.mode === 'chroma-key'
         ? 'Chroma-Key'
         : shouldMuxAudio
-        ? 'Composited + Mixed Audio'
-        : 'Composited';
-    if (exportIntroDur > 0 || exportOutroDur > 0) {
-      setExportStatus('Loading detailed ride map tiles for Intro & Outro...');
-      await preloadRideOverviewTiles(
-        ride,
-        project.hud.mapLayer,
-        Math.round(w * 0.78),
-        Math.round(h * 0.32)
-      );
-    }
+        ? 'Browser Capture + Mixed Audio'
+        : 'Browser Capture';
 
     setExportStatus(`Rendering ${w}×${h} @ ${opts.fps}fps (${modeLabel})...`);
-
     const startWall = performance.now();
 
     try {
@@ -5575,11 +6069,13 @@ export default function App() {
         const rawRideSec = tSec - exportIntroDur;
         const vidTime = Math.max(0, Math.min(rawRideSec, totalDurationSec));
 
-        // Sync Music A2 trimmed window & smooth fade-in / fade-out during muxed audio export
         if (shouldMuxAudio && musicEl && project.audio.musicUrl) {
           const inMusicWindow = tSec >= exportMusicStart && tSec < exportMusicEnd;
           if (inMusicWindow) {
-            const musicDur = Math.max(1, Number.isFinite(musicEl.duration) && musicEl.duration > 0 ? musicEl.duration : 60);
+            const musicDur = Math.max(
+              1,
+              Number.isFinite(musicEl.duration) && musicEl.duration > 0 ? musicEl.duration : 60
+            );
             const targetM = (exportMusicTrim + (tSec - exportMusicStart)) % musicDur;
             if (musicEl.paused) {
               try {
@@ -5628,13 +6124,14 @@ export default function App() {
           }
         }
 
-        // Sync active file-based video clip + stacked overlay videos
         const activeP =
           rawRideSec >= 0
             ? placements.find(
                 (pl) => rawRideSec >= pl.timelineStartSec && rawRideSec < pl.timelineEndSec
               )
             : undefined;
+
+        const seekTasks: Promise<void>[] = [];
         videoElementsRef.current.forEach((vEl, clipId) => {
           const ovClip = (project.overlayVideoClips ?? []).find((ov) => ov.id === clipId);
           if (ovClip) {
@@ -5646,8 +6143,8 @@ export default function App() {
                 if (Math.abs(vEl.currentTime - targetSrc) > 0.35) {
                   vEl.currentTime = Math.min(vEl.duration || targetSrc, targetSrc);
                 }
-              } else if (vEl.readyState >= 2 && Math.abs(vEl.currentTime - targetSrc) > 0.08) {
-                vEl.currentTime = Math.min(vEl.duration || targetSrc, targetSrc);
+              } else {
+                seekTasks.push(seekVideoToExactTime(vEl, targetSrc));
               }
             } else if (!vEl.paused) {
               vEl.pause();
@@ -5665,15 +6162,14 @@ export default function App() {
               if (Math.abs(vEl.currentTime - targetSrc) > 0.35) {
                 vEl.currentTime = Math.min(vEl.duration || targetSrc, targetSrc);
               }
-            } else if (vEl.readyState >= 2 && Math.abs(vEl.currentTime - targetSrc) > 0.08) {
-              vEl.currentTime = Math.min(vEl.duration || targetSrc, targetSrc);
+            } else {
+              seekTasks.push(seekVideoToExactTime(vEl, targetSrc));
             }
           } else if (!vEl.paused) {
             vEl.pause();
           }
         });
 
-        // Sync stacked extra audio layers when muxing audio
         if (shouldMuxAudio) {
           (project.extraAudioClips ?? []).forEach((ea) => {
             const aEl = extraAudioElsRef.current.get(ea.id);
@@ -5700,13 +6196,12 @@ export default function App() {
           });
         }
 
-        // Sync rear-cam video if enabled
         const rearEl = rearVideoRef.current;
         if (
           rearEl &&
           project.rearCam?.enabled &&
           project.rearCam.sourceType === 'file' &&
-          rearEl.readyState >= 2 &&
+          rearEl.readyState >= 1 &&
           !inSlateOrEndCard
         ) {
           const rTarget = Math.max(0, vidTime + (project.rearCam.syncOffsetMs ?? 0) / 1000);
@@ -5714,140 +6209,26 @@ export default function App() {
             Number.isFinite(rearEl.duration) && rearEl.duration > 0
               ? rTarget % rearEl.duration
               : rTarget;
-          if (Math.abs(rearEl.currentTime - bounded) > 0.1) {
+          if (!shouldMuxAudio) {
+            seekTasks.push(seekVideoToExactTime(rearEl, bounded));
+          } else if (Math.abs(rearEl.currentTime - bounded) > 0.15) {
             rearEl.currentTime = bounded;
           }
         }
 
-        if (inIntroSlate && project.introSlate) {
-          renderIntroSlateCard(
-            ctx,
-            w,
-            h,
-            ride,
-            project.hud,
-            project.introSlate,
-            Math.min(1, tSec / exportIntroDur)
-          );
-        } else {
-          renderVideoTrack({
-            ctx,
-            width: w,
-            height: h,
-            timelineSec: rawRideSec,
-            clips: project.clips,
-            v1Visible: project.trackMeta.v1Visible,
-            videoElements: videoElementsRef.current,
-            chromaKeyMode: opts.mode === 'chroma-key',
-            transparentMode: opts.mode === 'transparent-alpha',
-          });
+        if (seekTasks.length > 0) {
+          await Promise.all(seekTasks);
+        }
 
-          if (inMvrCard && project.mvrCard) {
-            renderMostValuableRiderCard(
-              ctx,
-              w,
-              h,
-              ride,
-              project.hud,
-              project.mvrCard,
-              Math.min(1, Math.max(0, (tSec - exportMvrStart) / exportMvrDur))
-            );
-          } else if (inOutro) {
-            renderOutroCard(
-              ctx,
-              w,
-              h,
-              ride,
-              project.hud,
-              Math.min(1, Math.max(0, (tSec - exportOutroStart) / exportOutroDur)),
-              project.outroCard
-            );
-          } else {
-            const hasActiveV1Clip = Boolean(activeP);
-
-            // Render stacked overlay videos + Rear-Cam PiP beneath HUD layer
-            renderOverlayVideos({
-              ctx,
-              width: w,
-              height: h,
-              timelineSec: rawRideSec,
-              overlayVideos: project.overlayVideoClips,
-              videoElements: videoElementsRef.current,
-              v1Visible: project.trackMeta.v1Visible,
-              chromaKeyMode: opts.mode === 'chroma-key',
-              transparentMode: opts.mode === 'transparent-alpha',
-            });
-
-            if (hasActiveV1Clip) {
-              const evalSample = evaluateTelemetryAtTimelineTime(
-                vidTime,
-                project.clips,
-                ride,
-                project.hud.showGhostComparison ? ghostRide : null,
-                project.syncOffsetMs,
-                project.hud.smoothingSec,
-                project.hud.privacyZoneMeters,
-                project.driftPins,
-                project.customLapMarkersSec,
-                {
-                  riderWeightKg: project.hud.riderWeightKg,
-                  cleanSensorGlitches: project.hud.cleanSensorGlitches,
-                  segments: project.segments,
-                  hudFadeRanges: project.hudFadeRanges,
-                }
-              );
-
-              renderRearCamPip({
-                ctx,
-                width: w,
-                height: h,
-                timelineSec: vidTime,
-                rearCam: project.rearCam,
-                rearVideoEl: rearVideoRef.current,
-                chromaKeyMode: opts.mode === 'chroma-key',
-                transparentMode: opts.mode === 'transparent-alpha',
-              });
-
-              renderHudLayer({
-                ctx,
-                width: w,
-                height: h,
-                aspectRatio: project.aspectRatio,
-                timelineSec: vidTime,
-                ride,
-                evaluated: evalSample,
-                hud: project.hud,
-                customStyle: activeCustomStyle,
-                riderTrackers: project.riderTrackers,
-                textOverlays: project.textOverlays,
-                locationWaypoints: project.locationWaypoints,
-                groupRiders: project.groupRiders,
-                sponsorPopups: project.sponsorPopups,
-                v2Visible: project.trackMeta.v2Visible,
-                v3Visible: project.trackMeta.v3Visible,
-                selectedItem: null,
-                isExporting: true,
-                totalDurationSec,
-              });
-            }
-
-            renderGraphicOverlays({
-              ctx,
-              width: w,
-              height: h,
-              timelineSec: rawRideSec,
-              graphics: project.graphicOverlays,
-              v3Visible: project.trackMeta.v3Visible,
-            });
-          }
+        drawCompositedFrameAt(tSec);
+        if (typeof videoTrack?.requestFrame === 'function') {
+          videoTrack.requestFrame();
         }
 
         setExportProgress((f + 1) / totalFrames);
 
-        // Real-time pacing when muxing live Web Audio so audio stays perfectly locked; fast pace when video-only
-        const pacingScale = shouldMuxAudio ? 1.0 : 0.45;
-        const targetWall = startWall + (f + 1) * (frameIntervalMs * pacingScale);
-        const waitMs = Math.max(4, targetWall - performance.now());
+        const targetWall = startWall + (f + 1) * frameIntervalMs;
+        const waitMs = Math.max(1, targetWall - performance.now());
         await new Promise((res) => setTimeout(res, waitMs));
       }
     } finally {
@@ -5877,13 +6258,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      const suffix =
-        opts.mode === 'transparent-alpha'
-          ? 'AlphaHUD'
-          : opts.mode === 'chroma-key'
-          ? 'ChromaHUD'
-          : project.aspectRatio.replace(':', 'x');
-      a.download = `${project.name.replace(/[^a-z0-9-_]+/gi, '_')}_${suffix}.${ext}`;
+      a.download = `${baseFileName}.${ext}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -6645,6 +7020,12 @@ export default function App() {
           videoElementsRef={videoElementsRef}
           rearVideoRef={rearVideoRef}
           clipStatusMap={clipStatusMap}
+          previewPausedForExport={isExporting && disablePreviewDuringRender}
+          exportProgress={exportProgress}
+          exportStatus={exportStatus}
+          onTogglePreviewDuringExport={() =>
+            setDisablePreviewDuringRender((prev) => !prev)
+          }
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onSeek={(sec) => setPlayheadSec(sec)}
           onSetAspectRatio={(ar: AspectRatio) =>
@@ -6994,11 +7375,20 @@ export default function App() {
         isExporting={isExporting}
         progress={exportProgress}
         statusText={exportStatus}
+        disablePreviewDuringRender={disablePreviewDuringRender}
+        onToggleDisablePreviewDuringRender={setDisablePreviewDuringRender}
         onClose={() => setExportModalOpen(false)}
         onStartExport={handleStartExport}
         onCancelExport={() => {
           exportCancelRef.current = true;
+          const activeId = activeRenderJobIdRef.current;
+          if (activeId) {
+            void fetch(`/api/render-export/${activeId}/cancel`, { method: 'POST' }).catch(
+              () => {}
+            );
+          }
         }}
+        onOpenDesktopInstall={() => setInstallModalOpen(true)}
       />
 
       <DesktopInstallModal

@@ -9,16 +9,255 @@ import { createServer as createViteServer } from 'vite';
 
 const PORT = 3000;
 const CACHE_DIR = path.join(os.tmpdir(), 'velostudio-preview-cache');
+const EXPORT_DIR = path.join(os.tmpdir(), 'velostudio-render-exports');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.mkdirSync(EXPORT_DIR, { recursive: true });
 
-function resolveFfmpegBin(): string {
+function resolveStaticFfmpegBin(): string {
   if (typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 && fs.existsSync(ffmpegStatic)) {
     return ffmpegStatic;
   }
   return 'ffmpeg';
 }
 
-const FFMPEG_BIN = resolveFfmpegBin();
+const STATIC_FFMPEG_BIN = resolveStaticFfmpegBin();
+
+type HardwareEncoderId =
+  | 'h264_nvenc'
+  | 'h264_amf'
+  | 'h264_qsv'
+  | 'h264_videotoolbox'
+  | 'libx264';
+
+interface EncoderCapability {
+  id: HardwareEncoderId;
+  label: string;
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'cpu';
+  hardware: boolean;
+  ffmpegBin: string;
+}
+
+interface GpuEncoderReport {
+  gpuName: string | null;
+  driverVersion: string | null;
+  platform: string;
+  nvencReady: boolean;
+  hardwareReady: boolean;
+  activeEncoder: HardwareEncoderId;
+  activeEncoderLabel: string;
+  ffmpegBin: string;
+  availableEncoders: EncoderCapability[];
+  checkedAt: number;
+}
+
+function collectCandidateFfmpegBins(): string[] {
+  const candidates: string[] = [];
+  const add = (p?: string | null) => {
+    if (!p) return;
+    if (!candidates.includes(p)) candidates.push(p);
+  };
+
+  // Prefer system FFmpeg first because Windows/Linux system builds (Gyan.FFmpeg / distro) include NVENC/AMF/QSV
+  add('ffmpeg');
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const winPaths = [
+      path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+      'C:\\ffmpeg\\bin\\ffmpeg.exe',
+      path.join(programFiles, 'ffmpeg', 'bin', 'ffmpeg.exe'),
+      path.join(localAppData, 'VeloStudioPro', 'ffmpeg', 'bin', 'ffmpeg.exe'),
+    ];
+    for (const wp of winPaths) {
+      if (fs.existsSync(wp)) add(wp);
+    }
+  }
+  add(STATIC_FFMPEG_BIN);
+  return candidates;
+}
+
+function runQuickProbe(
+  cmd: string,
+  args: string[],
+  timeoutMs = 3500
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch {
+      resolve({ ok: false, stdout: '', stderr: 'spawn-error' });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        resolve({ ok: false, stdout, stderr: 'timeout' });
+      }
+    }, timeoutMs);
+
+    proc.stdout?.on('data', (d) => {
+      if (stdout.length < 4096) stdout += d.toString();
+    });
+    proc.stderr?.on('data', (d) => {
+      if (stderr.length < 4096) stderr += d.toString();
+    });
+    proc.on('error', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, stdout, stderr });
+      }
+    });
+    proc.on('close', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: code === 0, stdout, stderr });
+      }
+    });
+  });
+}
+
+async function detectNvidiaGpuInfo(): Promise<{ gpuName: string | null; driverVersion: string | null }> {
+  const res = await runQuickProbe(
+    'nvidia-smi',
+    ['--query-gpu=name,driver_version', '--format=csv,noheader'],
+    2500
+  );
+  if (!res.ok || !res.stdout.trim()) {
+    return { gpuName: null, driverVersion: null };
+  }
+  const firstLine = res.stdout.trim().split(/\r?\n/)[0] || '';
+  const [name, driver] = firstLine.split(',').map((s) => s.trim());
+  return {
+    gpuName: name || null,
+    driverVersion: driver || null,
+  };
+}
+
+async function smokeTestEncoder(bin: string, encoder: HardwareEncoderId): Promise<boolean> {
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=black:s=256x256:d=0.1:r=30',
+    '-frames:v',
+    '1',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:v',
+    encoder,
+    '-f',
+    'null',
+    '-',
+  ];
+  const res = await runQuickProbe(bin, args, 4000);
+  return res.ok;
+}
+
+let cachedGpuReport: GpuEncoderReport | null = null;
+let pendingGpuProbe: Promise<GpuEncoderReport> | null = null;
+
+async function detectHardwareEncoders(forceRefresh = false): Promise<GpuEncoderReport> {
+  if (!forceRefresh && cachedGpuReport) return cachedGpuReport;
+  if (!forceRefresh && pendingGpuProbe) return pendingGpuProbe;
+
+  pendingGpuProbe = (async () => {
+    const [nvidiaInfo] = await Promise.all([detectNvidiaGpuInfo()]);
+    const bins = collectCandidateFfmpegBins();
+
+    // Determine which candidate FFmpeg binaries actually exist and execute
+    const workingBins: string[] = [];
+    for (const bin of bins) {
+      const check = await runQuickProbe(bin, ['-version'], 2000);
+      if (check.ok) workingBins.push(bin);
+    }
+    if (workingBins.length === 0) {
+      workingBins.push(STATIC_FFMPEG_BIN);
+    }
+
+    const hwCandidates: Array<{
+      id: HardwareEncoderId;
+      label: string;
+      vendor: EncoderCapability['vendor'];
+    }> = [
+      { id: 'h264_nvenc', label: 'NVIDIA NVENC (H.264 GPU)', vendor: 'nvidia' },
+      { id: 'h264_amf', label: 'AMD AMF (H.264 GPU)', vendor: 'amd' },
+      { id: 'h264_qsv', label: 'Intel Quick Sync (H.264 GPU)', vendor: 'intel' },
+      { id: 'h264_videotoolbox', label: 'Apple VideoToolbox (H.264 GPU)', vendor: 'apple' },
+    ];
+
+    const available: EncoderCapability[] = [];
+
+    for (const cand of hwCandidates) {
+      // Skip Apple VideoToolbox on non-macOS and AMD AMF on non-Windows/Linux
+      if (cand.id === 'h264_videotoolbox' && process.platform !== 'darwin') continue;
+      if (cand.id === 'h264_amf' && process.platform === 'darwin') continue;
+      // On machines without nvidia-smi, skip NVENC smoke test if not Windows/Linux
+      if (cand.id === 'h264_nvenc' && process.platform === 'darwin') continue;
+
+      for (const bin of workingBins) {
+        const works = await smokeTestEncoder(bin, cand.id);
+        if (works) {
+          available.push({
+            id: cand.id,
+            label: cand.label,
+            vendor: cand.vendor,
+            hardware: true,
+            ffmpegBin: bin,
+          });
+          break;
+        }
+      }
+    }
+
+    const defaultCpuBin = workingBins[0] || STATIC_FFMPEG_BIN;
+    available.push({
+      id: 'libx264',
+      label: 'CPU H.264 (libx264 CFR)',
+      vendor: 'cpu',
+      hardware: false,
+      ffmpegBin: defaultCpuBin,
+    });
+
+    const best = available[0];
+    const report: GpuEncoderReport = {
+      gpuName: nvidiaInfo.gpuName,
+      driverVersion: nvidiaInfo.driverVersion,
+      platform: process.platform,
+      nvencReady: available.some((e) => e.id === 'h264_nvenc'),
+      hardwareReady: available.some((e) => e.hardware),
+      activeEncoder: best.id,
+      activeEncoderLabel: best.label,
+      ffmpegBin: best.ffmpegBin,
+      availableEncoders: available,
+      checkedAt: Date.now(),
+    };
+
+    cachedGpuReport = report;
+    pendingGpuProbe = null;
+    return report;
+  })();
+
+  return pendingGpuProbe;
+}
+
+function getPreferredFfmpegBinSync(): string {
+  return cachedGpuReport?.ffmpegBin || STATIC_FFMPEG_BIN;
+}
 
 // Limit concurrent FFmpeg encodes on the server so importing 15+ MOV clips never causes OOM
 const MAX_SERVER_FFMPEG_JOBS = 2;
@@ -132,100 +371,111 @@ async function runFfmpegTranscode(
 ): Promise<{ durationSec: number } & FfmpegContainerMetadata> {
   await acquireServerFfmpegSlot();
   try {
-    return await new Promise<{ durationSec: number } & FfmpegContainerMetadata>((resolve, reject) => {
-      // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
-      // Orientation-aware 1080p cap: Landscape 4K -> 1920x1080, Portrait 4K (iPhone 9:16) -> 1080x1920
-      // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and normalizes 10-bit HDR MOV/HEVC
-      const scaleFilter =
-        "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))':flags=lanczos,format=yuv420p";
-      const args = [
-        '-y',
-        '-err_detect',
-        'ignore_err',
-        '-i',
-        inputPath,
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a:0?',
-        '-sn',
-        '-dn',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-crf',
-        '23',
-        '-profile:v',
-        'high',
-        '-level',
-        '4.2',
-        '-pix_fmt',
-        'yuv420p',
-        '-vf',
-        scaleFilter,
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-ac',
-        '2',
-        '-movflags',
-        '+faststart',
-        outputPath,
-      ];
+    const gpuReport = await detectHardwareEncoders();
+    const nvencCap = gpuReport.availableEncoders.find((e) => e.id === 'h264_nvenc');
 
-      const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      let stderrHead = '';
-      let stderrTail = '';
-      let parsedDurationSec = 0;
-      let lastReportedPct = -1;
+    const runWithEncoder = (
+      bin: string,
+      useNvenc: boolean
+    ): Promise<{ durationSec: number } & FfmpegContainerMetadata> =>
+      new Promise<{ durationSec: number } & FfmpegContainerMetadata>((resolve, reject) => {
+        // Universal browser-playable H.264 8-bit yuv420p + AAC + faststart MP4
+        // Orientation-aware 1080p cap: Landscape 4K -> 1920x1080, Portrait 4K (iPhone 9:16) -> 1080x1920
+        // Strips Apple QuickTime tmcd/mebx metadata tracks (-sn -dn) and normalizes 10-bit HDR MOV/HEVC
+        const scaleFilter =
+          "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))':flags=lanczos,format=yuv420p";
+        const videoCodecArgs = useNvenc
+          ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+          : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-profile:v', 'high', '-level', '4.2'];
 
-      proc.stderr.on('data', (chunk) => {
-        const text = chunk.toString();
-        if (stderrHead.length < 16384) {
-          stderrHead += text;
-        }
-        stderrTail = (stderrTail + text).slice(-6000);
+        const args = [
+          '-y',
+          '-err_detect',
+          'ignore_err',
+          '-i',
+          inputPath,
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a:0?',
+          '-sn',
+          '-dn',
+          ...videoCodecArgs,
+          '-pix_fmt',
+          'yuv420p',
+          '-vf',
+          scaleFilter,
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-ac',
+          '2',
+          '-movflags',
+          '+faststart',
+          outputPath,
+        ];
 
-        if (parsedDurationSec === 0) {
-          const dm = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-          if (dm) {
-            parsedDurationSec =
-              parseInt(dm[1], 10) * 3600 + parseInt(dm[2], 10) * 60 + parseFloat(dm[3]);
+        const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let stderrHead = '';
+        let stderrTail = '';
+        let parsedDurationSec = 0;
+        let lastReportedPct = -1;
+
+        proc.stderr.on('data', (chunk) => {
+          const text = chunk.toString();
+          if (stderrHead.length < 16384) {
+            stderrHead += text;
           }
-        }
+          stderrTail = (stderrTail + text).slice(-6000);
 
-        if (parsedDurationSec > 0 && onProgress) {
-          const tm = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
-          if (tm) {
-            const curSec =
-              parseInt(tm[1], 10) * 3600 + parseInt(tm[2], 10) * 60 + parseFloat(tm[3]);
-            const pct = Math.max(1, Math.min(99, Math.round((curSec / parsedDurationSec) * 100)));
-            if (pct !== lastReportedPct) {
-              lastReportedPct = pct;
-              onProgress(pct);
+          if (parsedDurationSec === 0) {
+            const dm = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+            if (dm) {
+              parsedDurationSec =
+                parseInt(dm[1], 10) * 3600 + parseInt(dm[2], 10) * 60 + parseFloat(dm[3]);
             }
           }
-        }
-      });
-      proc.on('error', (err) => reject(err));
-      proc.on('close', (code) => {
-        if (code !== 0) {
-          reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderrTail.slice(-400)}`));
-          return;
-        }
-        let durationSec = parsedDurationSec;
-        if (durationSec === 0) {
-          const m = stderrTail.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-          if (m) {
-            durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+
+          if (parsedDurationSec > 0 && onProgress) {
+            const tm = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+            if (tm) {
+              const curSec =
+                parseInt(tm[1], 10) * 3600 + parseInt(tm[2], 10) * 60 + parseFloat(tm[3]);
+              const pct = Math.max(1, Math.min(99, Math.round((curSec / parsedDurationSec) * 100)));
+              if (pct !== lastReportedPct) {
+                lastReportedPct = pct;
+                onProgress(pct);
+              }
+            }
           }
-        }
-        const meta = parseFfmpegContainerMetadata(stderrHead);
-        resolve({ durationSec, ...meta });
+        });
+        proc.on('error', (err) => reject(err));
+        proc.on('close', (code) => {
+          if (code !== 0) {
+            reject(new Error(`FFmpeg transcode failed (code ${code}): ${stderrTail.slice(-400)}`));
+            return;
+          }
+          let durationSec = parsedDurationSec;
+          if (durationSec === 0) {
+            const m = stderrTail.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+            if (m) {
+              durationSec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+            }
+          }
+          const meta = parseFfmpegContainerMetadata(stderrHead);
+          resolve({ durationSec, ...meta });
+        });
       });
-    });
+
+    if (nvencCap) {
+      try {
+        return await runWithEncoder(nvencCap.ffmpegBin, true);
+      } catch {
+        // Clean automatic fallback to CPU libx264 if NVENC rejects an exotic input format
+      }
+    }
+    return await runWithEncoder(getPreferredFfmpegBinSync(), false);
   } finally {
     releaseServerFfmpegSlot();
   }
@@ -1002,6 +1252,552 @@ async function startServer() {
 
     res.setHeader('Content-Length', String(total));
     fs.createReadStream(filePath).pipe(res);
+  });
+
+  // =================== HARDWARE GPU & FRAME-ACCURATE CFR MP4 RENDER API ===================
+  // Warm up GPU encoder detection asynchronously on server boot
+  void detectHardwareEncoders();
+
+  function pruneOldExportFiles() {
+    try {
+      const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+      for (const file of fs.readdirSync(EXPORT_DIR)) {
+        const fp = path.join(EXPORT_DIR, file);
+        const st = fs.statSync(fp);
+        if (st.mtimeMs < cutoff) {
+          fs.unlinkSync(fp);
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+
+  function resolveConfinedExportPath(fileName: string): string {
+    const safeBase = path.basename(fileName);
+    const resolved = path.resolve(EXPORT_DIR, safeBase);
+    const rootWithSep = path.resolve(EXPORT_DIR) + path.sep;
+    if (!resolved.startsWith(rootWithSep)) {
+      throw new Error('Invalid export path.');
+    }
+    return resolved;
+  }
+
+  function sanitizeDownloadMp4Name(raw: unknown): string {
+    const base = typeof raw === 'string' ? raw.trim() : 'VeloStudio_Export.mp4';
+    const cleaned = base
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 120);
+    if (!cleaned) return 'VeloStudio_Export.mp4';
+    return cleaned.toLowerCase().endsWith('.mp4') ? cleaned : `${cleaned}.mp4`;
+  }
+
+  interface RenderExportSession {
+    jobId: string;
+    proc: ReturnType<typeof spawn>;
+    videoOnlyPath: string;
+    audioPath: string | null;
+    finalPath: string;
+    fileName: string;
+    ffmpegBin: string;
+    encoderUsed: HardwareEncoderId;
+    encoderLabel: string;
+    fps: number;
+    frameCount: number;
+    stderrTail: string;
+    exitPromise: Promise<number | null>;
+    finished: boolean;
+    cancelled: boolean;
+    createdAt: number;
+  }
+
+  const renderExportSessions = new Map<string, RenderExportSession>();
+  const completedExportFiles = new Map<string, { path: string; fileName: string; createdAt: number }>();
+
+  app.get('/api/gpu-encoders', async (req, res) => {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const report = await detectHardwareEncoders(refresh);
+    const isLocalComputer = isLoopbackLocalRequest(req);
+    res.json({
+      ...report,
+      environment: isLocalComputer ? 'local-computer' : 'cloud-hosted',
+    });
+  });
+
+  app.post('/api/render-export/start', express.json({ limit: '1mb' }), async (req, res) => {
+    pruneOldExportFiles();
+
+    // Limit concurrent active renders to protect RAM/GPU
+    if (renderExportSessions.size >= 2) {
+      res.status(429).json({
+        error: 'Another export render is already running. Please wait or cancel it first.',
+      });
+      return;
+    }
+
+    const rawW = Number(req.body?.width) || 1920;
+    const rawH = Number(req.body?.height) || 1080;
+    const width = Math.max(320, Math.min(3840, Math.round(rawW / 2) * 2));
+    const height = Math.max(320, Math.min(3840, Math.round(rawH / 2) * 2));
+    const rawFps = Number(req.body?.fps) || 30;
+    const fps = rawFps === 60 ? 60 : rawFps === 24 ? 24 : 30;
+    const rawBitrate = Number(req.body?.bitrateMbps);
+    const bitrateMbps = Number.isFinite(rawBitrate)
+      ? Math.max(4, Math.min(60, Math.round(rawBitrate)))
+      : width >= 2160 || height >= 2160
+      ? 35
+      : fps === 60
+      ? 20
+      : 14;
+    const requestedEncoder = String(req.body?.encoder || 'auto');
+    const fileName = sanitizeDownloadMp4Name(req.body?.fileName);
+
+    const report = await detectHardwareEncoders();
+    let chosen: EncoderCapability | undefined;
+
+    if (requestedEncoder === 'cpu' || requestedEncoder === 'libx264') {
+      chosen = report.availableEncoders.find((e) => e.id === 'libx264');
+    } else if (requestedEncoder === 'nvenc' || requestedEncoder === 'h264_nvenc') {
+      chosen =
+        report.availableEncoders.find((e) => e.id === 'h264_nvenc') ||
+        report.availableEncoders[0];
+    } else {
+      chosen = report.availableEncoders[0];
+    }
+
+    if (!chosen) {
+      chosen = {
+        id: 'libx264',
+        label: 'CPU H.264 (libx264 CFR)',
+        vendor: 'cpu',
+        hardware: false,
+        ffmpegBin: STATIC_FFMPEG_BIN,
+      };
+    }
+
+    const jobId = crypto.randomBytes(12).toString('hex');
+    const videoOnlyPath = resolveConfinedExportPath(`render_${jobId}_video.mp4`);
+    const finalPath = resolveConfinedExportPath(`render_${jobId}_final.mp4`);
+
+    let codecArgs: string[];
+    if (chosen.id === 'h264_nvenc') {
+      codecArgs = [
+        '-c:v',
+        'h264_nvenc',
+        '-preset',
+        'p4',
+        '-tune',
+        'hq',
+        '-rc',
+        'vbr',
+        '-cq',
+        '19',
+        '-b:v',
+        `${bitrateMbps}M`,
+        '-maxrate',
+        `${Math.round(bitrateMbps * 1.5)}M`,
+        '-bufsize',
+        `${bitrateMbps * 2}M`,
+        '-profile:v',
+        'high',
+      ];
+    } else if (chosen.id === 'h264_amf') {
+      codecArgs = [
+        '-c:v',
+        'h264_amf',
+        '-quality',
+        'balanced',
+        '-b:v',
+        `${bitrateMbps}M`,
+        '-maxrate',
+        `${Math.round(bitrateMbps * 1.5)}M`,
+      ];
+    } else if (chosen.id === 'h264_qsv') {
+      codecArgs = [
+        '-c:v',
+        'h264_qsv',
+        '-preset',
+        'medium',
+        '-b:v',
+        `${bitrateMbps}M`,
+      ];
+    } else if (chosen.id === 'h264_videotoolbox') {
+      codecArgs = [
+        '-c:v',
+        'h264_videotoolbox',
+        '-b:v',
+        `${bitrateMbps}M`,
+      ];
+    } else {
+      codecArgs = [
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-profile:v',
+        'high',
+        '-maxrate',
+        `${Math.round(bitrateMbps * 1.5)}M`,
+        '-bufsize',
+        `${bitrateMbps * 2}M`,
+      ];
+    }
+
+    const ffmpegArgs = [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      '-framerate',
+      String(fps),
+      '-i',
+      'pipe:0',
+      '-vf',
+      `scale=${width}:${height}:flags=lanczos,format=yuv420p`,
+      ...codecArgs,
+      '-pix_fmt',
+      'yuv420p',
+      '-vsync',
+      'cfr',
+      '-r',
+      String(fps),
+      '-g',
+      String(fps * 2),
+      '-movflags',
+      '+faststart',
+      videoOnlyPath,
+    ];
+
+    const proc = spawn(chosen.ffmpegBin, ffmpegArgs, {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+
+    const exitPromise = new Promise<number | null>((resolve) => {
+      proc.on('error', () => resolve(-1));
+      proc.on('close', (code) => resolve(code));
+    });
+
+    const session: RenderExportSession = {
+      jobId,
+      proc,
+      videoOnlyPath,
+      audioPath: null,
+      finalPath,
+      fileName,
+      ffmpegBin: chosen.ffmpegBin,
+      encoderUsed: chosen.id,
+      encoderLabel: chosen.label,
+      fps,
+      frameCount: 0,
+      stderrTail: '',
+      exitPromise,
+      finished: false,
+      cancelled: false,
+      createdAt: Date.now(),
+    };
+
+    proc.stderr?.on('data', (d) => {
+      session.stderrTail = (session.stderrTail + d.toString()).slice(-4000);
+    });
+
+    renderExportSessions.set(jobId, session);
+
+    res.json({
+      ok: true,
+      jobId,
+      encoderUsed: chosen.id,
+      encoderLabel: chosen.label,
+      hardware: chosen.hardware,
+      gpuName: report.gpuName,
+      width,
+      height,
+      fps,
+    });
+  });
+
+  app.post(
+    '/api/render-export/:jobId/frames',
+    express.raw({ type: 'application/octet-stream', limit: '45mb' }),
+    async (req, res) => {
+      const jobId = String(req.params.jobId || '');
+      if (!/^[a-f0-9]{24}$/.test(jobId)) {
+        res.status(400).json({ error: 'Invalid render job ID.' });
+        return;
+      }
+      const session = renderExportSessions.get(jobId);
+      if (!session || session.cancelled || session.finished) {
+        res.status(404).json({ error: 'Render session not found or already closed.' });
+        return;
+      }
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length < 4) {
+        res.status(400).json({ error: 'Missing binary frame batch payload.' });
+        return;
+      }
+      if (!session.proc.stdin || session.proc.stdin.destroyed || session.proc.exitCode !== null) {
+        res.status(500).json({
+          error: `FFmpeg encoder stopped unexpectedly: ${session.stderrTail.slice(-300)}`,
+        });
+        return;
+      }
+
+      try {
+        // Parse packed frame batch: [uint32BE byteLen][jpeg bytes]...
+        let offset = 0;
+        let writtenInBatch = 0;
+        while (offset + 4 <= body.length) {
+          const frameLen = body.readUInt32BE(offset);
+          offset += 4;
+          if (frameLen === 0 || offset + frameLen > body.length) {
+            break;
+          }
+          const frameSlice = body.subarray(offset, offset + frameLen);
+          offset += frameLen;
+
+          const canContinue = session.proc.stdin.write(frameSlice);
+          writtenInBatch += 1;
+          session.frameCount += 1;
+          if (!canContinue) {
+            await new Promise<void>((resolve, reject) => {
+              const stdin = session.proc.stdin!;
+              const onDrain = () => {
+                cleanup();
+                resolve();
+              };
+              const onError = (err: Error) => {
+                cleanup();
+                reject(err);
+              };
+              const onClose = () => {
+                cleanup();
+                reject(new Error('FFmpeg stdin closed early.'));
+              };
+              const cleanup = () => {
+                stdin.off('drain', onDrain);
+                stdin.off('error', onError);
+                stdin.off('close', onClose);
+              };
+              stdin.once('drain', onDrain);
+              stdin.once('error', onError);
+              stdin.once('close', onClose);
+            });
+          }
+        }
+
+        res.json({ ok: true, batchFrames: writtenInBatch, totalFrames: session.frameCount });
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : `Frame encode write failed: ${session.stderrTail.slice(-250)}`,
+        });
+      }
+    }
+  );
+
+  app.post('/api/render-export/:jobId/audio', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{24}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid render job ID.' });
+      return;
+    }
+    const session = renderExportSessions.get(jobId);
+    if (!session || session.cancelled) {
+      res.status(404).json({ error: 'Render session not found.' });
+      return;
+    }
+
+    const audioPath = resolveConfinedExportPath(`render_${jobId}_audio.wav`);
+    const ws = fs.createWriteStream(audioPath);
+    let receivedBytes = 0;
+    const maxBytes = 250 * 1024 * 1024;
+    let aborted = false;
+
+    req.on('data', (chunk: Buffer) => {
+      receivedBytes += chunk.length;
+      if (receivedBytes > maxBytes) {
+        aborted = true;
+        ws.destroy();
+        fs.unlink(audioPath, () => {});
+        if (!res.headersSent) {
+          res.status(413).json({ error: 'Audio mix exceeds 250 MB limit.' });
+        }
+      }
+    });
+    req.on('aborted', () => {
+      aborted = true;
+      ws.destroy();
+      fs.unlink(audioPath, () => {});
+    });
+    req.pipe(ws);
+    ws.on('error', (err) => {
+      fs.unlink(audioPath, () => {});
+      if (!res.headersSent) {
+        res.status(500).json({ error: `Audio upload failed: ${err.message}` });
+      }
+    });
+    ws.on('finish', () => {
+      if (aborted || res.headersSent) return;
+      session.audioPath = audioPath;
+      res.json({ ok: true, bytes: receivedBytes });
+    });
+  });
+
+  app.post('/api/render-export/:jobId/finish', async (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{24}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid render job ID.' });
+      return;
+    }
+    const session = renderExportSessions.get(jobId);
+    if (!session) {
+      res.status(404).json({ error: 'Render session not found.' });
+      return;
+    }
+    session.finished = true;
+
+    try {
+      if (session.proc.stdin && !session.proc.stdin.destroyed) {
+        session.proc.stdin.end();
+      }
+      const code = await session.exitPromise;
+      if (code !== 0 || !fs.existsSync(session.videoOnlyPath)) {
+        throw new Error(
+          `FFmpeg render failed (code ${code}): ${session.stderrTail.slice(-350)}`
+        );
+      }
+
+      let deliverablePath = session.videoOnlyPath;
+
+      if (session.audioPath && fs.existsSync(session.audioPath)) {
+        const muxArgs = [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          session.videoOnlyPath,
+          '-i',
+          session.audioPath,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-shortest',
+          '-movflags',
+          '+faststart',
+          session.finalPath,
+        ];
+        const muxExit = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          const mp = spawn(session.ffmpegBin, muxArgs, {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            windowsHide: true,
+          });
+          let errText = '';
+          mp.stderr?.on('data', (d) => {
+            errText = (errText + d.toString()).slice(-2000);
+          });
+          mp.on('error', () => resolve({ code: -1, stderr: 'mux-spawn-error' }));
+          mp.on('close', (c) => resolve({ code: c, stderr: errText }));
+        });
+
+        fs.unlink(session.audioPath, () => {});
+        if (muxExit.code === 0 && fs.existsSync(session.finalPath)) {
+          fs.unlink(session.videoOnlyPath, () => {});
+          deliverablePath = session.finalPath;
+        }
+      }
+
+      const stat = fs.statSync(deliverablePath);
+      completedExportFiles.set(jobId, {
+        path: deliverablePath,
+        fileName: session.fileName,
+        createdAt: Date.now(),
+      });
+      renderExportSessions.delete(jobId);
+
+      res.json({
+        ok: true,
+        jobId,
+        downloadUrl: `/api/render-export/${jobId}/download`,
+        fileName: session.fileName,
+        encoderUsed: session.encoderUsed,
+        encoderLabel: session.encoderLabel,
+        frameCount: session.frameCount,
+        sizeBytes: stat.size,
+      });
+    } catch (err) {
+      renderExportSessions.delete(jobId);
+      fs.unlink(session.videoOnlyPath, () => {});
+      if (session.audioPath) fs.unlink(session.audioPath, () => {});
+      fs.unlink(session.finalPath, () => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to finalize rendered MP4.',
+      });
+    }
+  });
+
+  app.post('/api/render-export/:jobId/cancel', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{24}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid render job ID.' });
+      return;
+    }
+    const session = renderExportSessions.get(jobId);
+    if (session) {
+      session.cancelled = true;
+      try {
+        session.proc.stdin?.destroy();
+        session.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      renderExportSessions.delete(jobId);
+      fs.unlink(session.videoOnlyPath, () => {});
+      if (session.audioPath) fs.unlink(session.audioPath, () => {});
+      fs.unlink(session.finalPath, () => {});
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/render-export/:jobId/download', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    if (!/^[a-f0-9]{24}$/.test(jobId)) {
+      res.status(400).end();
+      return;
+    }
+    const entry = completedExportFiles.get(jobId);
+    if (!entry || !fs.existsSync(entry.path)) {
+      res.status(404).json({ error: 'Rendered MP4 file expired or not found.' });
+      return;
+    }
+    const safeResolved = resolveConfinedExportPath(path.basename(entry.path));
+    if (safeResolved !== path.resolve(entry.path)) {
+      res.status(403).end();
+      return;
+    }
+    const stat = fs.statSync(safeResolved);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeDownloadMp4Name(entry.fileName)}"`);
+    fs.createReadStream(safeResolved).pipe(res);
   });
 
   // Mount Vite middleware in development, or serve built dist/ in production

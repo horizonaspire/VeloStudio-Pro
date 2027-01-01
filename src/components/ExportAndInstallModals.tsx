@@ -1,20 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Film,
   HardDrive,
   Laptop,
   Loader2,
   MonitorDown,
   Package,
+  RefreshCw,
   X,
+  Zap,
 } from 'lucide-react';
 import { downloadWindowsDesktopBuilderKit } from '../engine/windowsExeKit';
 import type { AspectRatio } from '../types/studio';
+
+export type ExportEncoderChoice = 'auto' | 'nvenc' | 'cpu' | 'browser';
 
 export interface ExportOptions {
   resolution: '4k' | '1080p' | '720p';
@@ -22,6 +29,25 @@ export interface ExportOptions {
   mode: 'composited' | 'transparent-alpha' | 'chroma-key';
   includeOutro: boolean;
   includeAudio: boolean;
+  encoder: ExportEncoderChoice;
+  disablePreviewDuringRender: boolean;
+}
+
+export interface GpuEncoderStatus {
+  environment: 'local-computer' | 'cloud-hosted';
+  gpuName: string | null;
+  driverVersion: string | null;
+  platform: string;
+  nvencReady: boolean;
+  hardwareReady: boolean;
+  activeEncoder: string;
+  activeEncoderLabel: string;
+  availableEncoders: Array<{
+    id: string;
+    label: string;
+    vendor: string;
+    hardware: boolean;
+  }>;
 }
 
 interface ExportModalProps {
@@ -32,9 +58,12 @@ interface ExportModalProps {
   isExporting: boolean;
   progress: number; // 0..1
   statusText: string;
+  disablePreviewDuringRender: boolean;
+  onToggleDisablePreviewDuringRender: (disabled: boolean) => void;
   onClose: () => void;
   onStartExport: (opts: ExportOptions) => void;
   onCancelExport: () => void;
+  onOpenDesktopInstall?: () => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -45,15 +74,41 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   isExporting,
   progress,
   statusText,
+  disablePreviewDuringRender,
+  onToggleDisablePreviewDuringRender,
   onClose,
   onStartExport,
   onCancelExport,
+  onOpenDesktopInstall,
 }) => {
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('1080p');
   const [fps, setFps] = useState<30 | 60>(30);
   const [mode, setMode] = useState<'composited' | 'transparent-alpha' | 'chroma-key'>('composited');
   const [includeOutro, setIncludeOutro] = useState(defaultIncludeOutro);
   const [includeAudio, setIncludeAudio] = useState(true);
+  const [encoder, setEncoder] = useState<ExportEncoderChoice>('auto');
+  const [gpuInfo, setGpuInfo] = useState<GpuEncoderStatus | null>(null);
+  const [loadingGpu, setLoadingGpu] = useState(false);
+
+  const fetchGpuStatus = async (refresh = false) => {
+    setLoadingGpu(true);
+    try {
+      const resp = await fetch(`/api/gpu-encoders${refresh ? '?refresh=1' : ''}`);
+      if (resp.ok) {
+        const data = (await resp.json()) as GpuEncoderStatus;
+        setGpuInfo(data);
+      }
+    } catch {
+      // Backend GPU probe unavailable (e.g., static offline PWA)
+    } finally {
+      setLoadingGpu(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    void fetchGpuStatus(false);
+  }, [open]);
 
   if (!open) return null;
 
@@ -77,10 +132,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       : '1280 × 720';
 
   const finalDur = totalDurationSec + (includeOutro && mode === 'composited' ? 4 : 0);
+  const effectiveEncoder: ExportEncoderChoice =
+    mode === 'transparent-alpha' ? 'browser' : encoder;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-lg border border-white/12 bg-[#181B20] shadow-2xl">
+      <div className="w-full max-w-xl rounded-lg border border-white/12 bg-[#181B20] shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Film className="h-4 w-4 text-[#2563EB]" />
@@ -93,7 +150,91 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           )}
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="max-h-[78vh] overflow-y-auto p-5 space-y-4">
+          {/* Hardware GPU & Local Environment Status */}
+          <div
+            className={`rounded-md border px-3.5 py-2.5 text-xs ${
+              gpuInfo?.nvencReady
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                : gpuInfo?.hardwareReady
+                ? 'border-sky-500/40 bg-sky-500/10 text-sky-200'
+                : 'border-white/10 bg-[#14171D] text-slate-300'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                {gpuInfo?.nvencReady ? (
+                  <>
+                    <Zap className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      NVIDIA NVENC Hardware Ready
+                      {gpuInfo.gpuName ? ` · ${gpuInfo.gpuName}` : ''}
+                    </span>
+                  </>
+                ) : gpuInfo?.hardwareReady ? (
+                  <>
+                    <Zap className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                    <span>{gpuInfo.activeEncoderLabel} Ready</span>
+                  </>
+                ) : (
+                  <>
+                    <Cpu className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                    <span>
+                      {gpuInfo?.environment === 'local-computer'
+                        ? gpuInfo.gpuName
+                          ? `Local PC (${gpuInfo.gpuName}) · CPU CFR Active`
+                          : 'Local PC · Frame-Accurate CPU CFR (.mp4)'
+                        : 'Cloud Preview · Frame-Accurate CFR MP4 (CPU)'}
+                    </span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={loadingGpu || isExporting}
+                onClick={() => void fetchGpuStatus(true)}
+                className="flex items-center gap-1 rounded border border-white/10 bg-[#111317] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-white/25 hover:text-white disabled:opacity-50"
+                title="Re-scan local NVIDIA / GPU video encoders"
+              >
+                <RefreshCw className={`h-2.5 w-2.5 ${loadingGpu ? 'animate-spin' : ''}`} />
+                Re-scan GPU
+              </button>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              {gpuInfo?.nvencReady ? (
+                <span className="text-emerald-300/90">
+                  Driver {gpuInfo.driverVersion || 'detected'} · Exporting constant-framerate H.264 MP4 directly on your NVIDIA GPU.
+                </span>
+              ) : gpuInfo?.environment === 'local-computer' && gpuInfo.gpuName ? (
+                <span className="text-amber-300">
+                  NVIDIA GPU detected, but FFmpeg with NVENC is missing. Install system FFmpeg (run our v4 Installer or <code className="text-amber-200">winget install Gyan.FFmpeg</code>), then click Re-scan GPU.
+                </span>
+              ) : gpuInfo?.environment === 'cloud-hosted' ? (
+                <>
+                  <span>
+                    Frame-accurate CFR MP4 prevents choppy frames. To encode with your PC&apos;s local NVIDIA GPU drivers, run VeloStudio Pro locally.
+                  </span>
+                  {onOpenDesktopInstall && !isExporting && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenDesktopInstall();
+                      }}
+                      className="font-semibold text-[#60A5FA] hover:text-white whitespace-nowrap"
+                    >
+                      Install on My PC →
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span>
+                  Frame-accurate Constant Frame Rate (CFR) encoding eliminates choppy real-time dropped frames.
+                </span>
+              )}
+            </div>
+          </div>
+
           {/* Output Mode */}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-slate-300">Render Mode</label>
@@ -109,7 +250,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               >
                 <div className="text-xs font-semibold">Full Video</div>
                 <div className="mt-0.5 text-[10px] text-slate-400">
-                  Footage + HUD + Maps
+                  Smooth CFR .mp4 + HUD
                 </div>
               </button>
               <button
@@ -137,11 +278,67 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               >
                 <div className="text-xs font-semibold">Green Screen</div>
                 <div className="mt-0.5 text-[10px] text-slate-400">
-                  Chroma #00FF00 HUD
+                  Chroma #00FF00 CFR .mp4
                 </div>
               </button>
             </div>
           </div>
+
+          {/* Encoder Engine Selector */}
+          {mode !== 'transparent-alpha' && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-300">
+                Video Encoder (Zero-Drop Constant Frame Rate)
+              </label>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {(
+                  [
+                    {
+                      id: 'auto' as const,
+                      title: 'Auto Best',
+                      sub: gpuInfo?.nvencReady ? 'NVIDIA NVENC' : 'CFR H.264 MP4',
+                      disabled: false,
+                    },
+                    {
+                      id: 'nvenc' as const,
+                      title: 'NVIDIA NVENC',
+                      sub: gpuInfo?.nvencReady ? 'Hardware GPU' : 'Local PC Only',
+                      disabled: !gpuInfo?.nvencReady,
+                    },
+                    {
+                      id: 'cpu' as const,
+                      title: 'CPU CFR MP4',
+                      sub: 'x264 Constant FPS',
+                      disabled: false,
+                    },
+                    {
+                      id: 'browser' as const,
+                      title: 'Browser Fast',
+                      sub: 'Direct .webm',
+                      disabled: false,
+                    },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={isExporting || item.disabled}
+                    onClick={() => setEncoder(item.id)}
+                    className={`rounded-md border px-2.5 py-2 text-left transition-colors ${
+                      effectiveEncoder === item.id
+                        ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                        : item.disabled
+                        ? 'border-white/[0.06] bg-[#111317]/50 text-slate-500 cursor-not-allowed'
+                        : 'border-white/10 bg-[#111317] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold">{item.title}</div>
+                    <div className="mt-0.5 text-[10px] text-slate-400">{item.sub}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Resolution & FPS */}
           <div className="grid grid-cols-2 gap-3">
@@ -185,55 +382,76 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
-          {mode === 'composited' && (
-            <div className="space-y-2">
-              <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-3 py-2.5">
-                <div>
-                  <div className="text-xs font-medium text-slate-200">
-                    Mix A1 Wind-Filtered Audio + A2 Music into Export
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Muxes camera audio (with high-pass wind filter) &amp; music directly into the saved file
-                  </div>
+          {/* Render Performance & Audio Options */}
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-3 py-2.5">
+              <div className="pr-3">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                  <EyeOff className="h-3.5 w-3.5 text-[#60A5FA]" />
+                  Turn Off Live Preview During Rendering
                 </div>
-                <input
-                  type="checkbox"
-                  disabled={isExporting}
-                  checked={includeAudio}
-                  onChange={(e) => setIncludeAudio(e.target.checked)}
-                  className="h-4 w-4 accent-[#2563EB]"
-                />
-              </label>
+                <div className="text-[11px] text-slate-400">
+                  Pauses the 4K stage viewport while exporting so 100% of GPU &amp; CPU goes into faster, smoother rendering
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={disablePreviewDuringRender}
+                onChange={(e) => onToggleDisablePreviewDuringRender(e.target.checked)}
+                className="h-4 w-4 accent-[#2563EB]"
+              />
+            </label>
 
-              <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-3 py-2.5">
-                <div>
-                  <div className="text-xs font-medium text-slate-200">
-                    Append 4s Animated Route Flyover Outro
+            {mode === 'composited' && (
+              <>
+                <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-3 py-2.5">
+                  <div className="pr-3">
+                    <div className="text-xs font-medium text-slate-200">
+                      Mix A1 Wind-Filtered Audio + A2 Music into Export
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Renders sample-accurate mixed camera audio &amp; music directly into the saved file
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-400">
-                    Progressive colored route draw-in, distance, elevation gain, max speed &amp; avg W/kg
+                  <input
+                    type="checkbox"
+                    disabled={isExporting}
+                    checked={includeAudio}
+                    onChange={(e) => setIncludeAudio(e.target.checked)}
+                    className="h-4 w-4 accent-[#2563EB]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-3 py-2.5">
+                  <div className="pr-3">
+                    <div className="text-xs font-medium text-slate-200">
+                      Append 4s Animated Route Flyover Outro
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Progressive colored route draw-in, distance, elevation gain, max speed &amp; avg W/kg
+                    </div>
                   </div>
-                </div>
-                <input
-                  type="checkbox"
-                  disabled={isExporting}
-                  checked={includeOutro}
-                  onChange={(e) => setIncludeOutro(e.target.checked)}
-                  className="h-4 w-4 accent-[#2563EB]"
-                />
-              </label>
-            </div>
-          )}
+                  <input
+                    type="checkbox"
+                    disabled={isExporting}
+                    checked={includeOutro}
+                    onChange={(e) => setIncludeOutro(e.target.checked)}
+                    className="h-4 w-4 accent-[#2563EB]"
+                  />
+                </label>
+              </>
+            )}
+          </div>
 
           {/* Export Progress */}
           {isExporting ? (
-            <div className="space-y-2 rounded-md border border-[#2563EB]/40 bg-[#111317] p-3.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="flex items-center gap-2 font-medium text-slate-100">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3B82F6]" />
-                  {statusText}
+            <div className="space-y-2.5 rounded-md border border-[#2563EB]/40 bg-[#111317] p-3.5">
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="flex items-center gap-2 font-medium text-slate-100 min-w-0 truncate">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#3B82F6]" />
+                  <span className="truncate">{statusText}</span>
                 </span>
-                <span className="font-mono-tabular font-semibold text-[#60A5FA]">
+                <span className="font-mono-tabular font-semibold text-[#60A5FA] shrink-0">
                   {Math.round(progress * 100)}%
                 </span>
               </div>
@@ -243,15 +461,35 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   style={{ width: `${Math.min(100, Math.round(progress * 100))}%` }}
                 />
               </div>
-              <p className="text-[11px] text-slate-400">
-                Rendering frames locally on your computer with zero cloud upload. Keep this window visible until saving completes.
-              </p>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <p className="text-[11px] text-slate-400">
+                  Keep this window visible until saving completes.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onToggleDisablePreviewDuringRender(!disablePreviewDuringRender)}
+                  className="flex shrink-0 items-center gap-1 rounded border border-white/12 bg-[#181B20] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-white/30"
+                >
+                  {disablePreviewDuringRender ? (
+                    <>
+                      <Eye className="h-3 w-3 text-[#60A5FA]" />
+                      Preview: OFF
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="h-3 w-3 text-slate-400" />
+                      Turn Off Preview
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="flex items-center justify-between rounded-md border border-white/[0.07] bg-[#14171D] px-3 py-2 text-xs text-slate-300">
               <span>Output Sequence Duration</span>
               <span className="font-mono-tabular font-semibold text-white">
-                {finalDur.toFixed(1)}s · {aspectRatio}
+                {finalDur.toFixed(1)}s · {aspectRatio} ·{' '}
+                {effectiveEncoder === 'browser' ? 'WebM' : 'CFR H.264 MP4'}
               </span>
             </div>
           )}
@@ -275,7 +513,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </button>
               <button
                 onClick={() =>
-                  onStartExport({ resolution, fps, mode, includeOutro, includeAudio })
+                  onStartExport({
+                    resolution,
+                    fps,
+                    mode,
+                    includeOutro,
+                    includeAudio,
+                    encoder: effectiveEncoder,
+                    disablePreviewDuringRender,
+                  })
                 }
                 className="flex items-center gap-1.5 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
               >
@@ -320,6 +566,17 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [customPublishedUrl, setCustomPublishedUrl] = useState(defaultStudioUrl);
   const [customGithubRepo, setCustomGithubRepo] = useState(defaultGithubRepo);
+  const [gpuInfo, setGpuInfo] = useState<GpuEncoderStatus | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    fetch('/api/gpu-encoders')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setGpuInfo(d as GpuEncoderStatus);
+      })
+      .catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
@@ -378,116 +635,50 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
         </div>
 
         <div className="max-h-[78vh] overflow-y-auto p-5 space-y-4">
-          {/* Option 1: Direct Standalone Desktop App Install */}
-          <div className="rounded-md border border-[#2563EB]/40 bg-[#14171D] p-4 space-y-3">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-white">
-                  1. Instant Standalone Desktop App (Syncs with Studio)
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  Installs VeloStudio Pro onto Windows 10/11 or macOS directly from Chrome or Edge with a Desktop icon, frameless studio window, offline caching, and 1-click Studio updates via the top-bar <strong className="text-slate-200">Updates</strong> button.
-                </p>
-              </div>
-              <MonitorDown className="h-5 w-5 shrink-0 text-[#3B82F6]" />
-            </div>
-
-            {isInstalled ? (
-              <div className="flex items-center gap-2 rounded bg-emerald-500/15 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-300">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                VeloStudio Pro is already running in standalone desktop mode.
-              </div>
-            ) : canNativePrompt ? (
-              <button
-                onClick={async () => {
-                  const ok = await onTriggerNativeInstall();
-                  if (ok) onClose();
-                }}
-                className="flex w-full items-center justify-center gap-2 rounded-md bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
-              >
-                <MonitorDown className="h-4 w-4" />
-                Install VeloStudio Pro Now
-              </button>
-            ) : isIOS ? (
-              <div className="rounded border border-white/10 bg-[#111317] p-3 text-xs text-slate-300 space-y-1">
-                <div>1. Tap the <strong>Share</strong> icon in Safari.</div>
-                <div>2. Scroll down and choose <strong>Add to Home Screen</strong>.</div>
-              </div>
-            ) : isPrivateDevPreview ? (
-              <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-100 space-y-2">
-                <div className="font-semibold text-amber-300">
-                  Publish once to unlock 1-click desktop installation:
+          {/* Current Runtime Status Banner */}
+          <div
+            className={`rounded-md border px-3.5 py-2.5 text-xs ${
+              gpuInfo?.environment === 'local-computer'
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-100'
+            }`}
+          >
+            {gpuInfo?.environment === 'local-computer' ? (
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  Running Locally on Your Computer (localhost:3000)
                 </div>
-                <div className="text-slate-200 space-y-1">
-                  <div>
-                    1. Publish/deploy VeloStudio Pro from your AI Studio toolbar to get your own live app URL.
-                  </div>
-                  <div>
-                    2. Open your published URL in Chrome or Edge, then click <strong>Install Desktop App → Install VeloStudio Pro Now</strong>.
-                  </div>
-                  <div>
-                    3. Anytime you publish changes in AI Studio later, click <strong>Updates → Sync &amp; Update from Studio</strong> inside your installed app.
-                  </div>
-                </div>
-              </div>
-            ) : isInIframe ? (
-              <div className="space-y-2.5">
-                <div className="rounded border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
-                  Chrome and Edge block 1-click app installation inside an embedded frame. Open VeloStudio Pro in its own browser tab first—then click <strong>Install Desktop App</strong>.
-                </div>
-                <div className="flex items-center gap-2">
-                  <a
-                    href={standaloneUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex flex-1 items-center justify-center gap-2 rounded-md bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Open in Standalone Tab to Install
-                  </a>
-                  <button
-                    type="button"
-                    onClick={handleCopyUrl}
-                    className="flex items-center gap-1.5 rounded-md border border-white/15 bg-[#20242B] px-3 py-2.5 text-xs font-medium text-slate-200 hover:border-white/30 transition-colors"
-                  >
-                    {copiedUrl ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        Copy Link
-                      </>
-                    )}
-                  </button>
+                <div className="text-[11px] text-emerald-200/90">
+                  {gpuInfo.nvencReady
+                    ? `NVIDIA NVENC Hardware Active (${gpuInfo.gpuName || 'NVIDIA GPU'} · Driver ${gpuInfo.driverVersion || 'detected'}). Exports and clip conversions run directly on your GPU.`
+                    : gpuInfo.gpuName
+                    ? `Detected ${gpuInfo.gpuName}. Install system FFmpeg (winget install Gyan.FFmpeg) or re-run the v4 Installer below to activate NVIDIA NVENC.`
+                    : `Active encoder: ${gpuInfo.activeEncoderLabel}.`}
                 </div>
               </div>
             ) : (
-              <div className="rounded border border-white/10 bg-[#111317] p-3 text-xs text-slate-300 space-y-1.5">
-                <div className="font-semibold text-slate-100">
-                  Install in 2 clicks in Chrome or Edge (no download needed):
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-amber-300">
+                  <Zap className="h-4 w-4 shrink-0" />
+                  Currently Running in Cloud Browser — Install Locally for NVIDIA NVENC GPU Rendering
                 </div>
-                <div>
-                  1. Click the <strong>Install VeloStudio Pro</strong> icon on the right side of your browser address bar.
-                </div>
-                <div>
-                  2. Or open the browser menu (<strong>⋮</strong> or <strong>⋯</strong>) → <strong>Apps</strong> → <strong>Install VeloStudio Pro</strong>.
+                <div className="text-[11px] text-slate-200">
+                  Web browsers in the cloud cannot access your local Windows NVIDIA drivers directly. Use <strong>Option 1 below (v4 Local Installer)</strong> to run VeloStudio Pro natively on your Windows PC with full <strong>NVIDIA NVENC hardware encoding</strong> and Desktop shortcuts.
                 </div>
               </div>
             )}
           </div>
 
-          {/* Option 2: Zero-Admin 1-Click Desktop Installer (GitHub or Studio) */}
-          <div className="rounded-md border border-white/10 bg-[#14171D] p-4 space-y-3">
+          {/* Option 1: Permanent 1-Click Local Computer Installer with NVIDIA NVENC (Recommended for GPU) */}
+          <div className="rounded-md border border-[#F59E0B]/40 bg-[#14171D] p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  2. Permanent 1-Click Computer Installer (v3 — Zero Admin Needed)
+                  1. Full Local PC Installer + NVIDIA NVENC GPU Setup (v4 — Recommended)
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  Unzip anywhere and double-click <code className="text-slate-200">1-Click-Install-VeloStudioPro.bat</code>. Powered by native Windows PowerShell (no batch quirks), installs cleanly into your user AppData folder, creates Desktop &amp; Start Menu shortcuts, auto-starts the local server before opening a frameless app window, and connects to GitHub or your Published Studio URL for 1-click updates.
+                  Unzip anywhere and double-click <code className="text-slate-200">1-Click-Install-VeloStudioPro.bat</code>. Installs locally into your user AppData folder (zero admin needed), detects your <strong className="text-emerald-300">NVIDIA GPU</strong>, sets up <strong className="text-slate-200">FFmpeg with NVENC hardware encoding</strong> via winget, creates Desktop &amp; Start Menu shortcuts, and opens a GPU-accelerated frameless studio window.
                 </p>
               </div>
               <Package className="h-5 w-5 shrink-0 text-[#F59E0B]" />
@@ -524,21 +715,114 @@ export const DesktopInstallModal: React.FC<DesktopInstallModalProps> = ({
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
                 <HardDrive className="h-3.5 w-3.5 shrink-0" />
-                PowerShell-backed · Auto Desktop shortcut · Windows &amp; macOS/Linux
+                NVIDIA NVENC auto-setup · Desktop shortcut · Windows &amp; macOS/Linux
               </div>
               <button
                 onClick={handleDownloadExeKit}
                 disabled={downloadingKit}
-                className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/15 bg-[#20242B] px-3.5 py-2 text-xs font-semibold text-white hover:border-[#F59E0B] transition-colors whitespace-nowrap"
+                className="flex shrink-0 items-center gap-1.5 rounded-md bg-[#F59E0B] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#FBBF24] transition-colors whitespace-nowrap"
               >
                 {downloadingKit ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <Download className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  <Download className="h-3.5 w-3.5" />
                 )}
-                {kitDone ? 'Downloaded Installer (v3)' : 'Download 1-Click Installer (v3)'}
+                {kitDone ? 'Downloaded Installer (v4 GPU)' : 'Download 1-Click Installer (v4 GPU)'}
               </button>
             </div>
+          </div>
+
+          {/* Option 2: Direct Standalone Browser/PWA App Install */}
+          <div className="rounded-md border border-white/10 bg-[#14171D] p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  2. Quick Browser Desktop Shortcut (Cloud / PWA Mode)
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Installs a frameless Chrome/Edge app icon with offline caching (uses cloud CPU encoding unless running from <code className="text-slate-300">localhost:3000</code>).
+                </p>
+              </div>
+              <MonitorDown className="h-5 w-5 shrink-0 text-[#3B82F6]" />
+            </div>
+
+            {isInstalled ? (
+              <div className="flex items-center gap-2 rounded bg-emerald-500/15 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-300">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                VeloStudio Pro is already running in standalone desktop window mode.
+              </div>
+            ) : canNativePrompt ? (
+              <button
+                onClick={async () => {
+                  const ok = await onTriggerNativeInstall();
+                  if (ok) onClose();
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
+              >
+                <MonitorDown className="h-4 w-4" />
+                Install Desktop Window Now
+              </button>
+            ) : isIOS ? (
+              <div className="rounded border border-white/10 bg-[#111317] p-3 text-xs text-slate-300 space-y-1">
+                <div>1. Tap the <strong>Share</strong> icon in Safari.</div>
+                <div>2. Scroll down and choose <strong>Add to Home Screen</strong>.</div>
+              </div>
+            ) : isPrivateDevPreview ? (
+              <div className="rounded border border-white/10 bg-[#111317] p-3 text-xs leading-relaxed text-slate-300 space-y-1.5">
+                <div className="font-semibold text-slate-100">
+                  For local NVIDIA GPU encoding, use Option 1 above (push to GitHub → run v4 Installer).
+                </div>
+                <div className="text-slate-400">
+                  Or publish from AI Studio and open your published link in Chrome/Edge to install as a cloud desktop window.
+                </div>
+              </div>
+            ) : isInIframe ? (
+              <div className="space-y-2.5">
+                <div className="rounded border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
+                  Chrome and Edge block 1-click app installation inside an embedded frame. Open VeloStudio Pro in its own browser tab first.
+                </div>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={standaloneUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex flex-1 items-center justify-center gap-2 rounded-md bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open in Standalone Tab to Install
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyUrl}
+                    className="flex items-center gap-1.5 rounded-md border border-white/15 bg-[#20242B] px-3 py-2.5 text-xs font-medium text-slate-200 hover:border-white/30 transition-colors"
+                  >
+                    {copiedUrl ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Link
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded border border-white/10 bg-[#111317] p-3 text-xs text-slate-300 space-y-1.5">
+                <div className="font-semibold text-slate-100">
+                  Install in 2 clicks in Chrome or Edge:
+                </div>
+                <div>
+                  1. Click the <strong>Install VeloStudio Pro</strong> icon on the right side of your browser address bar.
+                </div>
+                <div>
+                  2. Or open the browser menu (<strong>⋮</strong> or <strong>⋯</strong>) → <strong>Apps</strong> → <strong>Install VeloStudio Pro</strong>.
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
