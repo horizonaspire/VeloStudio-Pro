@@ -137,6 +137,17 @@ export interface RideTelemetry {
   };
 }
 
+export type ClipCreationSource = 'gpmf-gpsu' | 'quicktime-iso' | 'mvhd' | 'file-mtime';
+export type ClipSyncSource = 'gps' | 'clock' | 'anchor' | 'manual' | 'spread' | 'peak';
+export type SyncTimestampMode = 'auto' | 'start' | 'end';
+
+export interface ClipGpsPoint {
+  offsetSec: number;
+  lat: number;
+  lon: number;
+  speedKph?: number;
+}
+
 export interface VideoClip {
   id: string;
   name: string;
@@ -145,15 +156,18 @@ export interface VideoClip {
   demoImageUrl?: string;
   videoUrl?: string;
   creationEpochMs?: number; // Video clock timestamp for 1-click auto-sync
-  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
-  gpsLat?: number; // Embedded camera GPS latitude (e.g., iPhone QuickTime ISO6709)
+  creationSource?: ClipCreationSource;
+  gpsLat?: number; // Embedded camera GPS latitude (e.g., iPhone QuickTime ISO6709 or GoPro GPMF)
   gpsLon?: number; // Embedded camera GPS longitude
+  gpsTrack?: ClipGpsPoint[]; // Optional sampled GPS trajectory (GoPro GPMF) for heading & out-and-back disambiguation
   sourceDurationSec: number;
   trimStartSec: number;
   trimEndSec: number;
   /** Optional explicit starting ride second inside the shared FIT/GPX file for multi-clip mixes */
   rideStartSec?: number;
-  syncSource?: 'gps' | 'clock' | 'manual' | 'spread' | 'peak';
+  syncSource?: ClipSyncSource;
+  syncDetail?: string; // Human-readable diagnostic of how this clip locked to .FIT
+  gpsErrorM?: number; // Closest spatial match error in meters (when GPS-locked)
   /** Optional explicit ride-phase timeline start (sec from 0) allowing black-space gaps on V1 */
   timelineStartSec?: number;
   speedMultiplier: number; // 0.5x to 8x
@@ -424,9 +438,10 @@ export interface MediaBinItem {
   demoImageUrl?: string;
   videoUrl?: string;
   creationEpochMs?: number;
-  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  creationSource?: ClipCreationSource;
   gpsLat?: number;
   gpsLon?: number;
+  gpsTrack?: ClipGpsPoint[];
   durationSec: number;
   inSec: number;
   outSec: number;
@@ -436,7 +451,7 @@ export interface MediaBinItem {
 
 export interface IntroSlateConfig {
   enabled: boolean;
-  durationSec: number; // 2..6s
+  durationSec: number; // 2..15s
   rideTitle: string;
   dateLabel: string;
   routeLabel: string;
@@ -445,6 +460,16 @@ export interface IntroSlateConfig {
   showFtSponsor: boolean;
   style?: 'velong-hype' | 'peloton-classic';
   soundMode?: 'freewheel-drop' | 'freewheel-pure' | 'off';
+  theme?: 'velong' | 'midnight' | 'gold' | 'crimson' | 'emerald';
+  brandName?: string;
+  hypeTagline?: string;
+  rosterTitle?: string;
+  leadRiderBadge?: string;
+  footerText?: string;
+  showRouteMap?: boolean;
+  showRoster?: boolean;
+  showVelongLogo?: boolean;
+  backgroundImageUrl?: string | null;
 }
 
 export interface GroupRiderEntry {

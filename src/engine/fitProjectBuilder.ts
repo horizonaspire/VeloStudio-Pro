@@ -1,7 +1,10 @@
 import { createDefaultWidgetOffsets } from './demoRide';
-import { computeTimelinePlacements, matchClipToRide } from './telemetryParser';
+import { computeTimelinePlacements, syncAllClipsToRide } from './telemetryParser';
 import type {
   AspectRatio,
+  ClipCreationSource,
+  ClipGpsPoint,
+  ClipSyncSource,
   GroupRiderEntry,
   IntroSlateConfig,
   LocationWaypoint,
@@ -51,16 +54,19 @@ export interface WizardClipDraft {
   videoUrl: string;
   durationSec: number;
   creationEpochMs?: number;
-  creationSource?: 'quicktime-iso' | 'mvhd' | 'file-mtime';
+  creationSource?: ClipCreationSource;
   gpsLat?: number;
   gpsLon?: number;
+  gpsTrack?: ClipGpsPoint[];
   needsTranscode: boolean;
   included: boolean;
   trimStartSec: number;
   trimEndSec: number;
   speedMultiplier: number;
   rideStartSec: number;
-  syncSource: 'gps' | 'clock' | 'spread' | 'peak' | 'manual';
+  syncSource: ClipSyncSource;
+  syncDetail?: string;
+  gpsErrorM?: number;
   transitionOut: TransitionType;
 }
 
@@ -607,20 +613,9 @@ export function applyQuickMixPreset(
       ].sort((a, b) => a - b)
     : [];
 
-  // Discover any shared camera timezone shift (e.g. WAT UTC+1 in mvhd) across clips before matching
-  let sharedTzShiftSec: number | undefined;
-  if (ride) {
-    for (const c of ordered) {
-      const probe = matchClipToRide(c, ride);
-      if (probe.matched && typeof probe.tzShiftSec === 'number') {
-        sharedTzShiftSec = probe.tzShiftSec;
-        if (probe.syncSource === 'gps') break;
-      }
-    }
-  }
-
+  // Build trimmed drafts first so syncAllClipsToRide accounts for exact trimStartSec on every clip
   let activeIdx = 0;
-  return ordered.map((clip, rawIdx) => {
+  const preTrimmed = ordered.map((clip, rawIdx) => {
     const trans =
       rawIdx === ordered.length - 1
         ? 'cut'
@@ -630,7 +625,7 @@ export function applyQuickMixPreset(
       return { ...clip, transitionOut: trans };
     }
 
-    const idx = activeIdx++;
+    activeIdx++;
     const dur = Math.max(1, clip.durationSec);
     let trimStart = 0;
     let trimEnd = dur;
@@ -640,7 +635,6 @@ export function applyQuickMixPreset(
       const targetTotal = preset === 'action-60' ? 60 : 90;
       const sliceTarget = Math.max(4, Math.min(dur, targetTotal / includedCount));
       if (dur > sliceTarget + 1) {
-        // Grab crisp action middle section of each clip
         trimStart = Number(((dur - sliceTarget) * 0.45).toFixed(1));
         trimEnd = Number((trimStart + sliceTarget).toFixed(1));
       }
@@ -654,51 +648,80 @@ export function applyQuickMixPreset(
       speed = 2;
     }
 
-    // Determine exact FIT start timestamp using GPS route matching + UTC/timezone-corrected clock
-    let rideStartSec = 0;
-    let syncSource: WizardClipDraft['syncSource'] = 'spread';
+    return {
+      ...clip,
+      trimStartSec: trimStart,
+      trimEndSec: trimEnd,
+      speedMultiplier: speed,
+      transitionOut: trans,
+    };
+  });
 
-    if (ride) {
-      const matched = matchClipToRide(
-        {
-          creationEpochMs: clip.creationEpochMs,
-          creationSource: clip.creationSource,
-          gpsLat: clip.gpsLat,
-          gpsLon: clip.gpsLon,
-          trimStartSec: trimStart,
-        },
-        ride,
-        sharedTzShiftSec
-      );
-      if (matched.matched) {
-        rideStartSec = matched.rideStartSec;
-        syncSource = matched.syncSource;
-      }
-    }
+  if (!ride) {
+    return preTrimmed;
+  }
 
-    if (syncSource !== 'gps' && syncSource !== 'clock') {
+  // Run the full Telemetry Overlay multi-clip sync engine (GPS trajectory + continuous camera offset + UTC/TZ clock)
+  const tempVideoClips: VideoClip[] = preTrimmed.map((c) => ({
+    id: c.id,
+    name: c.name,
+    sourceType: 'file',
+    videoUrl: c.videoUrl,
+    creationEpochMs: c.creationEpochMs,
+    creationSource: c.creationSource,
+    gpsLat: c.gpsLat,
+    gpsLon: c.gpsLon,
+    gpsTrack: c.gpsTrack,
+    sourceDurationSec: c.durationSec,
+    trimStartSec: c.trimStartSec,
+    trimEndSec: Math.max(c.trimStartSec + 0.5, c.trimEndSec),
+    rideStartSec: c.syncSource === 'manual' ? c.rideStartSec : undefined,
+    syncSource: c.syncSource === 'manual' ? 'manual' : undefined,
+    speedMultiplier: c.speedMultiplier,
+    colorLook: 'original',
+    stabilize: false,
+    transitionOut: c.transitionOut,
+    transitionDurationSec: 0.6,
+    volume: 0.9,
+  }));
+
+  const synced = syncAllClipsToRide(tempVideoClips, ride, {
+    preserveManual: true,
+    timestampMode: 'auto',
+  });
+  const syncedById = new Map(synced.clips.map((c) => [c.id, c]));
+
+  let incIdx = 0;
+  return preTrimmed.map((clip) => {
+    if (!clip.included) return clip;
+    const idx = incIdx++;
+    const dur = Math.max(1, clip.durationSec);
+    const matched = syncedById.get(clip.id);
+
+    let rideStartSec = matched?.rideStartSec ?? 0;
+    let syncSource: WizardClipDraft['syncSource'] = matched?.syncSource ?? 'spread';
+    const syncDetail = matched?.syncDetail;
+    const gpsErrorM = matched?.gpsErrorM;
+
+    if (syncSource === 'spread') {
       if (preset === 'highlights' && peakTimes.length > 0) {
         const targetPeak = peakTimes[idx % peakTimes.length];
         rideStartSec = Math.max(0, Math.min(Math.max(0, rideDur - 2), targetPeak - 2));
         syncSource = 'peak';
       } else if (includedCount === 1) {
         rideStartSec = 0;
-        syncSource = 'spread';
       } else {
         const span = Math.max(0, rideDur - Math.min(dur, rideDur * 0.3));
         rideStartSec = Number(((idx / Math.max(1, includedCount - 1)) * span).toFixed(1));
-        syncSource = 'spread';
       }
     }
 
     return {
       ...clip,
-      trimStartSec: trimStart,
-      trimEndSec: trimEnd,
-      speedMultiplier: speed,
       rideStartSec: Number(rideStartSec.toFixed(1)),
       syncSource,
-      transitionOut: trans,
+      syncDetail,
+      gpsErrorM,
     };
   });
 }
@@ -826,11 +849,14 @@ export function assembleNewRideProject(params: AssembleProjectParams): StudioPro
     creationSource: c.creationSource,
     gpsLat: c.gpsLat,
     gpsLon: c.gpsLon,
+    gpsTrack: c.gpsTrack,
     sourceDurationSec: c.durationSec,
     trimStartSec: c.trimStartSec,
     trimEndSec: Math.max(c.trimStartSec + 0.5, c.trimEndSec),
     rideStartSec: c.rideStartSec,
     syncSource: c.syncSource,
+    syncDetail: c.syncDetail,
+    gpsErrorM: c.gpsErrorM,
     speedMultiplier: c.speedMultiplier,
     colorLook: 'original',
     stabilize: false,

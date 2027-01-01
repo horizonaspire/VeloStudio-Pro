@@ -3883,14 +3883,17 @@ export const PremiereTimeline: React.FC<PremiereTimelineProps> = ({
                 <div
                   onClick={() => {
                     if (suppressClickRef.current) return;
+                    onSelect({ kind: 'intro' });
                     onSeek(introDur * 0.45);
                   }}
-                  title={`Intro Slate (${introDur}s) — drag right edge to resize duration`}
+                  title={`Intro Card (${introDur}s) — click to edit title, theme, roster & photo, or drag right edge to resize`}
                   style={{ left: '0px', width: `${Math.max(16, introDur * pxPerSec)}px` }}
-                  className={`group absolute top-[3px] bottom-[3px] z-10 flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-bold text-sky-100 transition-colors ${
+                  className={`group absolute top-[3px] bottom-[3px] z-10 flex cursor-pointer items-center justify-center overflow-hidden rounded-[2px] border px-1 font-mono-tabular text-[9px] font-bold transition-colors ${
                     activeDragKey === 'card:intro'
-                      ? 'z-30 border-white bg-[#1D64AE] ring-2 ring-white/75'
-                      : 'border-sky-400/70 bg-[#144374] hover:bg-[#1B5591]'
+                      ? 'z-30 border-white bg-[#1D64AE] text-white ring-2 ring-white/75'
+                      : selection?.kind === 'intro'
+                      ? 'border-white ring-1 ring-white bg-[#1D64AE] text-white'
+                      : 'border-sky-400/70 bg-[#144374] text-sky-100 hover:bg-[#1B5591]'
                   }`}
                 >
                   <span className="truncate pr-1">INTRO {introDur}s</span>

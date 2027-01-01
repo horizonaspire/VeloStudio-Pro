@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Anchor,
+  ArrowDownUp,
   CheckCircle2,
   Clock,
   Compass,
@@ -20,11 +22,18 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { RideTelemetry, StudioProject, VideoClip } from '../types/studio';
+import type {
+  RideTelemetry,
+  StudioProject,
+  SyncTimestampMode,
+  VideoClip,
+} from '../types/studio';
 import {
   computeTimelinePlacements,
+  detectRidePauseGaps,
   findGpsPassesOnRide,
   sampleTelemetryAtTime,
+  type MultiClipSyncOptions,
 } from '../engine/telemetryParser';
 import { latLonToWorldTile } from '../engine/mapRenderer';
 
@@ -36,7 +45,9 @@ interface RideSyncStudioModalProps {
   initialClipId?: string | null;
   onUpdateClip: (clipId: string, patch: Partial<VideoClip>) => void;
   onShiftAllClips: (deltaSec: number, excludeClipId?: string) => void;
-  onAutoSyncAll: () => void;
+  onAutoSyncAll: (opts?: MultiClipSyncOptions) => void;
+  onAnchorSyncFromClip: (anchorClipId: string, timestampMode?: SyncTimestampMode) => void;
+  onSortClipsByRideTime: () => void;
   onImportTelemetryFile: (file: File) => void;
   onJumpMainPlayheadToClip?: (clipId: string) => void;
 }
@@ -88,6 +99,17 @@ function getTileUrl(mode: MapTileMode, z: number, x: number, y: number): string 
   return `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}@2x.png`;
 }
 
+function formatSignedOffset(sec: number): string {
+  const sign = sec >= 0 ? '+' : '-';
+  const abs = Math.abs(sec);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
+  const s = abs % 60;
+  if (h > 0) return `${sign}${h}h ${String(m).padStart(2, '0')}m ${Math.round(s).toString().padStart(2, '0')}s`;
+  if (m > 0) return `${sign}${m}m ${Math.round(s).toString().padStart(2, '0')}s`;
+  return `${sign}${s.toFixed(1)}s`;
+}
+
 export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
   open,
   onClose,
@@ -97,6 +119,8 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
   onUpdateClip,
   onShiftAllClips,
   onAutoSyncAll,
+  onAnchorSyncFromClip,
+  onSortClipsByRideTime,
   onImportTelemetryFile,
   onJumpMainPlayheadToClip,
 }) => {
@@ -112,6 +136,7 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
   const [loopClip, setLoopClip] = useState<boolean>(true);
   const [tileMode, setTileMode] = useState<MapTileMode>('street');
   const [mapZoomToClip, setMapZoomToClip] = useState<boolean>(false);
+  const [timestampMode, setTimestampMode] = useState<SyncTimestampMode>('auto');
   const [mapRenderTick, setMapRenderTick] = useState<number>(0);
   const [isDraggingMap, setIsDraggingMap] = useState<boolean>(false);
   const [isDraggingChart, setIsDraggingChart] = useState<boolean>(false);
@@ -125,6 +150,49 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
   const [sessionBaselineSec, setSessionBaselineSec] = useState<number | null>(null);
 
   const placements = useMemo(() => computeTimelinePlacements(project.clips).placements, [project.clips]);
+  const pauseGaps = useMemo(() => detectRidePauseGaps(ride, 12), [ride]);
+
+  // Detect whether timeline clips are currently out of chronological FIT ride order
+  const isOutOfRideOrder = useMemo(() => {
+    if (project.clips.length < 2) return false;
+    let prevRide = -1;
+    for (const c of project.clips) {
+      const pl = placements.find((p) => p.clip.id === c.id);
+      const r =
+        typeof c.rideStartSec === 'number' && Number.isFinite(c.rideStartSec)
+          ? c.rideStartSec
+          : pl?.rideStartSec ?? 0;
+      if (r + 1 < prevRide) return true;
+      prevRide = r;
+    }
+    return false;
+  }, [project.clips, placements]);
+
+  // Multi-clip coverage span across the full FIT ride
+  const coverageStats = useMemo(() => {
+    if (project.clips.length === 0 || ride.samples.length === 0) return null;
+    let minSec = Infinity;
+    let maxSec = 0;
+    for (const c of project.clips) {
+      const pl = placements.find((p) => p.clip.id === c.id);
+      const rStart =
+        typeof c.rideStartSec === 'number' && Number.isFinite(c.rideStartSec)
+          ? c.rideStartSec
+          : pl?.rideStartSec ?? 0;
+      const rDur = Math.max(0.5, (c.trimEndSec - c.trimStartSec) * (c.speedMultiplier || 1));
+      minSec = Math.min(minSec, rStart);
+      maxSec = Math.max(maxSec, Math.min(ride.summary.durationSec, rStart + rDur));
+    }
+    if (!Number.isFinite(minSec)) return null;
+    const minDist = sampleTelemetryAtTime(ride, minSec).sample.distanceKm;
+    const maxDist = sampleTelemetryAtTime(ride, maxSec).sample.distanceKm;
+    return {
+      minSec,
+      maxSec,
+      minDist,
+      maxDist,
+    };
+  }, [project.clips, placements, ride]);
 
   // Select initial clip whenever modal opens or clips change
   useEffect(() => {
@@ -319,6 +387,29 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
     if (sessionBaselineSec === null) return 0;
     return Number((currentClipRideStartSec - sessionBaselineSec).toFixed(1));
   }, [currentClipRideStartSec, sessionBaselineSec]);
+
+  // Count how many other clips have camera timestamps and can auto-sync from the selected Master Anchor
+  const anchorablePeersCount = useMemo(() => {
+    if (!selectedClip || typeof selectedClip.creationEpochMs !== 'number') return 0;
+    return project.clips.filter(
+      (c) => c.id !== selectedClip.id && typeof c.creationEpochMs === 'number'
+    ).length;
+  }, [project.clips, selectedClip]);
+
+  // Implied camera clock offset vs FIT UTC start for the currently selected clip
+  const selectedImpliedOffsetSec = useMemo(() => {
+    if (!selectedClip || typeof selectedClip.creationEpochMs !== 'number' || !ride.startEpochMs) {
+      return null;
+    }
+    const effEpochMs =
+      timestampMode === 'end' &&
+      selectedClip.creationSource !== 'gpmf-gpsu' &&
+      selectedClip.creationSource !== 'quicktime-iso'
+        ? selectedClip.creationEpochMs - Math.round((selectedClip.sourceDurationSec || 0) * 1000)
+        : selectedClip.creationEpochMs;
+    const fileZeroRide = currentClipRideStartSec - Math.max(0, selectedClip.trimStartSec || 0);
+    return Number((fileZeroRide - (effEpochMs - ride.startEpochMs) / 1000).toFixed(1));
+  }, [selectedClip, ride.startEpochMs, timestampMode, currentClipRideStartSec]);
 
   const handleApplyDeltaToAll = useCallback(() => {
     if (Math.abs(sessionDeltaSec) < 0.1) return;
@@ -743,7 +834,21 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    // Markers for every clip
+    // Shade Garmin Auto-Pause / Coffee Stop gaps so user clearly sees non-moving intervals
+    for (const gap of pauseGaps) {
+      const gx1 = timeToX(gap.startSec);
+      const gx2 = Math.max(gx1 + 2, timeToX(gap.endSec));
+      ctx.fillStyle = 'rgba(100, 116, 139, 0.22)';
+      ctx.fillRect(gx1, padTop, gx2 - gx1, plotH);
+      if (gx2 - gx1 >= 26) {
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.8)';
+        ctx.font = 'bold 8px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('STOP', (gx1 + gx2) / 2, padTop + plotH - 4);
+      }
+    }
+
+    // Markers for every clip color-coded by sync method
     project.clips.forEach((clip, idx) => {
       const pl = placements.find((p) => p.clip.id === clip.id);
       const rStart =
@@ -755,19 +860,43 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
         (clip.trimEndSec - clip.trimStartSec) * (clip.speedMultiplier || 1)
       );
       const x1 = timeToX(rStart);
-      const x2 = Math.max(x1 + 3, timeToX(rStart + rDur));
+      const x2 = Math.max(x1 + 4, timeToX(rStart + rDur));
       const isSel = clip.id === selectedClip?.id;
 
-      ctx.fillStyle = isSel ? 'rgba(245, 158, 11, 0.35)' : 'rgba(148, 163, 184, 0.22)';
+      const fillCol = isSel
+        ? 'rgba(245, 158, 11, 0.42)'
+        : clip.syncSource === 'gps'
+        ? 'rgba(16, 185, 129, 0.28)'
+        : clip.syncSource === 'anchor'
+        ? 'rgba(139, 92, 246, 0.30)'
+        : clip.syncSource === 'clock'
+        ? 'rgba(56, 189, 248, 0.25)'
+        : clip.syncSource === 'manual'
+        ? 'rgba(245, 158, 11, 0.24)'
+        : 'rgba(244, 63, 94, 0.25)';
+
+      const barCol = isSel
+        ? '#F59E0B'
+        : clip.syncSource === 'gps'
+        ? '#10B981'
+        : clip.syncSource === 'anchor'
+        ? '#A78BFA'
+        : clip.syncSource === 'clock'
+        ? '#38BDF8'
+        : clip.syncSource === 'manual'
+        ? '#FBBF24'
+        : '#FB7185';
+
+      ctx.fillStyle = fillCol;
       ctx.fillRect(x1, padTop, x2 - x1, plotH);
 
-      ctx.fillStyle = isSel ? '#F59E0B' : '#94A3B8';
-      ctx.fillRect(x1, padTop, isSel ? 2 : 1, plotH);
+      ctx.fillStyle = barCol;
+      ctx.fillRect(x1, padTop, isSel ? 2.5 : 1.5, plotH);
 
       ctx.font = 'bold 9px Inter, system-ui, sans-serif';
-      ctx.fillStyle = isSel ? '#FDE68A' : '#94A3B8';
+      ctx.fillStyle = isSel ? '#FEF08A' : barCol;
       ctx.textAlign = 'left';
-      ctx.fillText(`#${idx + 1}`, x1 + 3, padTop + 9);
+      ctx.fillText(`#${idx + 1}`, x1 + 3, padTop + 9 + (idx % 2) * 10);
     });
 
     // Live playhead cursor
@@ -791,7 +920,7 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
     }
 
     ctx.restore();
-  }, [open, ride, project.clips, placements, selectedClip, liveRideSec, maxRideSec]);
+  }, [open, ride, project.clips, placements, pauseGaps, selectedClip, liveRideSec, maxRideSec]);
 
   const scrubChartAtClientX = useCallback(
     (clientX: number) => {
@@ -883,7 +1012,34 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* Timestamp Convention Switcher (Telemetry Overlay style: Clip Start vs Clip End) */}
+            <div
+              className="flex items-center rounded-md border border-white/10 bg-[#10131B] p-0.5 text-[10px]"
+              title="Some phones/action cams save clip END time instead of START time in MP4 metadata"
+            >
+              <span className="px-1.5 font-medium text-slate-500">Time:</span>
+              {(['auto', 'start', 'end'] as SyncTimestampMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    setTimestampMode(mode);
+                    if (ride.sourceFormat !== 'DEMO') {
+                      onAutoSyncAll({ timestampMode: mode, preserveManual: false });
+                    }
+                  }}
+                  className={`rounded px-2 py-1 font-semibold capitalize transition-colors ${
+                    timestampMode === mode
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {mode === 'auto' ? 'Auto' : mode === 'start' ? 'Clip Start' : 'Clip End'}
+                </button>
+              ))}
+            </div>
+
             <button
               type="button"
               onClick={() => fitInputRef.current?.click()}
@@ -899,12 +1055,12 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
 
             <button
               type="button"
-              onClick={onAutoSyncAll}
+              onClick={() => onAutoSyncAll({ timestampMode, preserveManual: false })}
               disabled={ride.sourceFormat === 'DEMO'}
               className="flex items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40 transition-colors"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Auto-Sync All (GPS &amp; Clock)
+              Auto-Sync All
             </button>
 
             <button
@@ -930,12 +1086,26 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
         {/* Main Body: Left Clip Queue + Right Interactive Sync Workspace */}
         <div className="flex flex-1 min-h-0 overflow-hidden">
           {/* Left Column: All Clips + Live Per-Clip Sync Diagnostics */}
-          <aside className="flex w-[290px] shrink-0 flex-col border-r border-white/10 bg-[#141821]">
-            <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2.5">
+          <aside className="flex w-[305px] shrink-0 flex-col border-r border-white/10 bg-[#141821]">
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-3 py-2.5">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 Timeline Clips ({project.clips.length})
               </span>
-              <span className="text-[10px] text-slate-500">Click clip to sync</span>
+              {project.clips.length > 1 && (
+                <button
+                  type="button"
+                  onClick={onSortClipsByRideTime}
+                  title="Reorder Track V1 clips chronologically by their synced .FIT ride timestamp"
+                  className={`flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                    isOutOfRideOrder
+                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                      : 'border-white/10 bg-[#1B202C] text-slate-300 hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  <ArrowDownUp className="h-3 w-3" />
+                  {isOutOfRideOrder ? 'Sort Ride Order' : 'In Ride Order'}
+                </button>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
@@ -945,13 +1115,22 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                   typeof clip.rideStartSec === 'number' && Number.isFinite(clip.rideStartSec)
                     ? clip.rideStartSec
                     : pl?.rideStartSec ?? 0;
+                const rEndSec = Math.min(
+                  maxRideSec,
+                  rSec + Math.max(0.5, (clip.trimEndSec - clip.trimStartSec) * (clip.speedMultiplier || 1))
+                );
                 const samp =
                   ride.samples.length > 0 ? sampleTelemetryAtTime(ride, rSec).sample : null;
                 const isSelected = clip.id === selectedClip?.id;
 
                 const badge =
                   clip.syncSource === 'gps'
-                    ? { label: 'GPS Locked', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' }
+                    ? {
+                        label: clip.creationSource === 'gpmf-gpsu' ? 'GPMF GPS' : 'GPS Locked',
+                        cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+                      }
+                    : clip.syncSource === 'anchor'
+                    ? { label: 'Anchor Synced', cls: 'border-violet-500/45 bg-violet-500/15 text-violet-200' }
                     : clip.syncSource === 'clock'
                     ? { label: 'Clock Synced', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' }
                     : clip.syncSource === 'manual'
@@ -959,13 +1138,16 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                     : { label: 'Needs Sync', cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300' };
 
                 const metaHint =
-                  typeof clip.gpsLat === 'number' && typeof clip.gpsLon === 'number'
+                  clip.syncDetail ||
+                  (clip.creationSource === 'gpmf-gpsu'
+                    ? 'GoPro GPMF satellite UTC + GPS'
+                    : typeof clip.gpsLat === 'number' && typeof clip.gpsLon === 'number'
                     ? `GPS ${clip.gpsLat.toFixed(4)}, ${clip.gpsLon.toFixed(4)}`
                     : clip.creationSource === 'quicktime-iso'
                     ? 'QuickTime UTC clock'
                     : clip.creationSource === 'mvhd'
                     ? 'MP4 container clock'
-                    : 'No embedded GPS — click road on map';
+                    : 'No embedded GPS — lock 1 clip as anchor');
 
                 return (
                   <button
@@ -1000,8 +1182,11 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
 
                     <div className="mt-2 grid grid-cols-3 gap-1 rounded bg-[#10131B] px-1.5 py-1 text-center font-mono-tabular text-[10px]">
                       <div>
-                        <span className="block text-[8px] uppercase text-slate-500">Ride</span>
-                        <span className="font-semibold text-slate-200">{formatClock(rSec)}</span>
+                        <span className="block text-[8px] uppercase text-slate-500">Ride Span</span>
+                        <span className="font-semibold text-slate-200">
+                          {formatClock(rSec)}
+                          <span className="text-slate-500">–{formatClock(rEndSec)}</span>
+                        </span>
                       </div>
                       <div>
                         <span className="block text-[8px] uppercase text-slate-500">Dist</span>
@@ -1017,8 +1202,8 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                       </div>
                     </div>
 
-                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
-                      <span className="truncate">{metaHint}</span>
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                      <span className="truncate" title={metaHint}>{metaHint}</span>
                       {samp && samp.speedKph < 3 && (
                         <span className="shrink-0 text-amber-400 font-medium">Stopped</span>
                       )}
@@ -1028,11 +1213,12 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
               })}
             </div>
 
-            {/* Bottom Help Tip */}
+            {/* Bottom GoPro Telemetry Overlay Master Anchor Tip */}
             <div className="border-t border-white/[0.07] bg-[#10131B] p-3 text-[10px] leading-relaxed text-slate-400">
-              <strong className="text-slate-200">Pro Tip:</strong> Click any road on the map to snap a
-              clip straight to that location, then press <strong className="text-white">Play</strong>{' '}
-              and nudge ±1s until accelerations &amp; turns match live speed &amp; power.
+              <strong className="text-violet-300">Multi-Clip Anchor Sync:</strong> Align{' '}
+              <strong className="text-white">any 1 clip</strong> to its exact road/speed, then click{' '}
+              <strong className="text-white">Master Anchor</strong> to lock every other clip across
+              the ride using camera clock intervals.
             </div>
           </aside>
 
@@ -1329,21 +1515,38 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                 </div>
               </div>
 
-              {/* Full-Ride Speed & Elevation Timeline Scrubber */}
+              {/* Full-Ride Multi-Clip Coverage & Speed/Elevation Scrubber */}
               <div className="rounded-lg border border-white/10 bg-[#151923] p-2.5 space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-semibold text-slate-200">
-                    Full Ride Speed &amp; Elevation Profile{' '}
-                    <span className="font-normal text-slate-400">
-                      (click or drag anywhere to jump this clip across the ride)
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-200">
+                      Full Ride Multi-Clip Timeline
                     </span>
-                  </span>
+                    {coverageStats && (
+                      <span className="rounded bg-[#0F131A] px-2 py-0.5 font-mono-tabular text-[10px] text-slate-300">
+                        {project.clips.length} clip{project.clips.length === 1 ? '' : 's'} ·{' '}
+                        {formatClock(coverageStats.minSec)} → {formatClock(coverageStats.maxSec)} (
+                        {formatDist(coverageStats.minDist)} → {formatDist(coverageStats.maxDist)})
+                      </span>
+                    )}
+                    {pauseGaps.length > 0 && (
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        {pauseGaps.length} auto-pause stop{pauseGaps.length === 1 ? '' : 's'}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex items-center gap-3 text-[10px]">
                     <span className="flex items-center gap-1 text-sky-300">
                       <span className="h-2 w-2 rounded-full bg-sky-400" /> Speed
                     </span>
                     <span className="flex items-center gap-1 text-amber-300">
                       <span className="h-2 w-2 rounded-full bg-amber-400" /> Elevation
+                    </span>
+                    <span className="flex items-center gap-1 text-emerald-300">
+                      <span className="h-2 w-2 rounded-full bg-emerald-400" /> GPS
+                    </span>
+                    <span className="flex items-center gap-1 text-violet-300">
+                      <span className="h-2 w-2 rounded-full bg-violet-400" /> Anchor
                     </span>
                   </div>
                 </div>
@@ -1368,12 +1571,48 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                       }
                     }
                   }}
-                  className="h-[96px] w-full cursor-ew-resize rounded border border-white/[0.06] block"
+                  className="h-[104px] w-full cursor-ew-resize rounded border border-white/[0.06] block"
                 />
               </div>
 
-              {/* Zoomed ±60s Precision Fine-Tune & Batch Sync Controls */}
+              {/* GoPro Telemetry Overlay Master Anchor + Zoomed ±60s Precision Fine-Tune */}
               <div className="rounded-lg border border-white/10 bg-[#171B24] p-3 space-y-2.5">
+                {/* Master Anchor Multi-Clip Sync Bar */}
+                {project.clips.length > 1 && ride.sourceFormat !== 'DEMO' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/35 bg-violet-500/10 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <Anchor className="h-4 w-4 text-violet-300 shrink-0" />
+                      <span className="font-semibold text-violet-100">
+                        Telemetry Overlay Master Anchor
+                      </span>
+                      <span className="text-[11px] text-violet-200/80">
+                        {anchorablePeersCount > 0
+                          ? `Locks ${anchorablePeersCount} other clip${
+                              anchorablePeersCount === 1 ? '' : 's'
+                            } to their exact .FIT points via camera clock intervals`
+                          : 'Other clips lack camera timestamps — align them individually on the map'}
+                      </span>
+                      {selectedImpliedOffsetSec !== null && (
+                        <span className="rounded bg-black/40 px-1.5 py-0.5 font-mono-tabular text-[10px] text-violet-200">
+                          Clock Offset: {formatSignedOffset(selectedImpliedOffsetSec)}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={anchorablePeersCount === 0}
+                      onClick={() => {
+                        onAnchorSyncFromClip(selectedClip.id, timestampMode);
+                        setSessionBaselineSec(currentClipRideStartSec);
+                      }}
+                      className="flex items-center gap-1.5 rounded-md bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40 transition-colors shrink-0"
+                    >
+                      <Anchor className="h-3.5 w-3.5" />
+                      Use This Clip as Master Anchor → Sync All
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
                     <Crosshair className="h-3.5 w-3.5 text-amber-400" />
@@ -1403,8 +1642,8 @@ export const RideSyncStudioModal: React.FC<RideSyncStudioModalProps> = ({
                         title="Shift every other clip by the exact same clock adjustment you just made"
                         className="flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
                       >
-                        Apply {sessionDeltaSec > 0 ? '+' : ''}
-                        {sessionDeltaSec.toFixed(1)}s Shift to All Clips
+                        Shift All Others {sessionDeltaSec > 0 ? '+' : ''}
+                        {sessionDeltaSec.toFixed(1)}s
                       </button>
                     )}
 

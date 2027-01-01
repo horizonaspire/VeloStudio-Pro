@@ -64,6 +64,7 @@ import {
   type SavedCustomPreset,
 } from './engine/storage';
 import {
+  anchorSyncClipsFromClip,
   computeSequenceCardsLayout,
   computeTimelinePlacements,
   evaluateTelemetryAtTimelineTime,
@@ -74,7 +75,9 @@ import {
   parseTelemetryFile,
   readVideoCreationEpochMs,
   readVideoSyncMetadata,
+  sortClipsByRideTime,
   syncAllClipsToRide,
+  type MultiClipSyncOptions,
 } from './engine/telemetryParser';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useAppUpdater } from './hooks/useAppUpdater';
@@ -136,6 +139,7 @@ import type {
   SegmentZone,
   SponsorPopup,
   StudioProject,
+  SyncTimestampMode,
   TextOverlay,
   TimelineTool,
   TrackMeta,
@@ -644,7 +648,7 @@ export default function App() {
 
         const mergeServerMeta = (c: VideoClip): { clip: VideoClip; improved: boolean } => {
           const rankSrc = (s?: VideoClip['creationSource']) =>
-            s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
+            s === 'gpmf-gpsu' ? 4 : s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
           const nextGpsLat =
             c.gpsLat === undefined && typeof data.gpsLat === 'number' ? data.gpsLat : c.gpsLat;
           const nextGpsLon =
@@ -1726,14 +1730,14 @@ export default function App() {
     );
   };
 
-  const handleAutoSyncByClock = async () => {
+  const handleAutoSyncByClock = async (opts?: MultiClipSyncOptions) => {
     if (project.clips.length === 0) {
       setProject((prev) => ({ ...prev, syncOffsetMs: 0 }));
       notify('Aligned timeline sync to 0.00s.');
       return;
     }
 
-    // Re-scan embedded QuickTime ISO date + GPS coordinates from any available local File handles
+    // Re-scan embedded GoPro GPMF GPSU/GPS5 + QuickTime ISO date + GPS coordinates from any available local File handles
     const enrichedClips: VideoClip[] = await Promise.all(
       project.clips.map(async (clip) => {
         const rawFile = rawFileMapRef.current.get(clip.id);
@@ -1746,6 +1750,7 @@ export default function App() {
               creationSource: meta.creationSource,
               gpsLat: meta.gpsLat,
               gpsLon: meta.gpsLon,
+              gpsTrack: meta.gpsTrack ?? clip.gpsTrack,
             };
           } catch {
             return clip;
@@ -1764,11 +1769,18 @@ export default function App() {
     const hasRealSyncMeta = enrichedClips.some(
       (c) =>
         (typeof c.gpsLat === 'number' && typeof c.gpsLon === 'number') ||
-        (c.creationEpochMs && liveRide.startEpochMs)
+        (c.gpsTrack && c.gpsTrack.length > 0) ||
+        (c.creationEpochMs && liveRide.startEpochMs) ||
+        c.syncSource === 'manual'
     );
 
     if (hasRealSyncMeta) {
-      const synced = syncAllClipsToRide(enrichedClips, liveRide, { preserveManual: false });
+      const synced = syncAllClipsToRide(enrichedClips, liveRide, {
+        preserveManual: opts?.preserveManual ?? false,
+        timestampMode: opts?.timestampMode ?? 'auto',
+        globalClockOffsetSec: opts?.globalClockOffsetSec,
+        useManualAsAnchors: opts?.useManualAsAnchors,
+      });
       setProject((prev) => ({
         ...prev,
         clips: synced.clips,
@@ -1780,8 +1792,37 @@ export default function App() {
 
     setProject((prev) => ({ ...prev, syncOffsetMs: 0 }));
     notify(
-      'Aligned sync to 0.00s. Relink or import original camera MP4/MOV clips with your .FIT file for automatic GPS & clock lock, or adjust any clip’s FIT Ride Position in the Clip Inspector.'
+      'Aligned sync to 0.00s. Open Sync Studio to lock 1 clip on the route map and anchor all other clips.'
     );
+  };
+
+  const handleAnchorSyncFromClip = (
+    anchorClipId: string,
+    timestampMode: SyncTimestampMode = 'auto'
+  ) => {
+    const liveRide = rideRef.current;
+    if (liveRide.sourceFormat === 'DEMO') {
+      notify('Load your real .FIT / .GPX ride file first before anchoring clips.');
+      return;
+    }
+    const res = anchorSyncClipsFromClip(project.clips, anchorClipId, liveRide, {
+      timestampMode,
+    });
+    setProject((prev) => ({
+      ...prev,
+      clips: res.clips,
+      syncOffsetMs: 0,
+    }));
+    notify(res.summary);
+  };
+
+  const handleSortClipsByRideTime = () => {
+    if (project.clips.length <= 1) return;
+    setProject((prev) => ({
+      ...prev,
+      clips: sortClipsByRideTime(prev.clips),
+    }));
+    notify('Sorted Track V1 clips chronologically by .FIT ride time.');
   };
 
   const handleSetDriftPin = (pinNumber: 1 | 2) => {
@@ -1953,7 +1994,7 @@ export default function App() {
       // Immediately start universal H.264 format conversion right when the clip is linked
       void transcodeFileToPlayableUrl(file, clipId);
 
-      // Extract QuickTime ISO-8601 date + GPS coordinates from original file for accurate FIT & Map sync
+      // Extract GoPro GPMF GPSU/GPS5 + QuickTime ISO-8601 date + GPS coordinates from original file for accurate FIT & Map sync
       void readVideoSyncMetadata(file, 15).then((syncMeta) => {
         const liveRide = rideRef.current;
         setProject((prev) => {
@@ -1965,6 +2006,7 @@ export default function App() {
                   creationSource: syncMeta.creationSource,
                   gpsLat: syncMeta.gpsLat,
                   gpsLon: syncMeta.gpsLon,
+                  gpsTrack: syncMeta.gpsTrack ?? c.gpsTrack,
                 }
               : c
           );
@@ -2131,7 +2173,7 @@ export default function App() {
     // Immediately auto-fix format to universal H.264 MP4 right when the clip is relinked
     void transcodeFileToPlayableUrl(file, clipId);
 
-    // Immediately extract QuickTime ISO date + GPS coordinates from the relinked file so FIT & Map lock accurately
+    // Immediately extract GoPro GPMF + QuickTime ISO date + GPS coordinates from the relinked file so FIT & Map lock accurately
     void readVideoSyncMetadata(file, 15).then((syncMeta) => {
       const liveRide = rideRef.current;
       setProject((prev) => {
@@ -2143,6 +2185,7 @@ export default function App() {
                 creationSource: syncMeta.creationSource,
                 gpsLat: syncMeta.gpsLat,
                 gpsLon: syncMeta.gpsLon,
+                gpsTrack: syncMeta.gpsTrack ?? c.gpsTrack,
               }
             : c
         );
@@ -2187,12 +2230,16 @@ export default function App() {
         if (origFile) rawFileMapRef.current.set(newId, origFile);
       }
 
+      const slicedRideStart = Number(
+        (host.rideStartSec + Math.max(0, start - host.clip.trimStartSec)).toFixed(2)
+      );
       reelClips.push({
         ...host.clip,
         id: newId,
         name: `${hl.label} (${hl.valueText})`,
         trimStartSec: Number(start.toFixed(2)),
         trimEndSec: Number(end.toFixed(2)),
+        rideStartSec: slicedRideStart,
         transitionOut: i % 2 === 0 ? 'zoom-dissolve' : 'crossfade',
         transitionDurationSec: 0.45,
       });
@@ -2400,6 +2447,7 @@ export default function App() {
                   creationSource: meta.creationSource,
                   gpsLat: meta.gpsLat,
                   gpsLon: meta.gpsLon,
+                  gpsTrack: meta.gpsTrack ?? clip.gpsTrack,
                 };
               } catch {
                 return clip;
@@ -2410,12 +2458,12 @@ export default function App() {
         );
 
         const synced = syncAllClipsToRide(enrichedClips, parsed, { preserveManual: false });
-        const syncNote =
-          synced.gpsCount > 0 || synced.clockCount > 0
-            ? `${synced.gpsCount > 0 ? `${synced.gpsCount} GPS` : ''}${
-                synced.gpsCount > 0 && synced.clockCount > 0 ? ' + ' : ''
-              }${synced.clockCount > 0 ? `${synced.clockCount} Clock` : ''} synced`
-            : '0.0s';
+        const syncedTotal = synced.gpsCount + synced.clockCount + synced.anchorCount;
+        const syncParts: string[] = [];
+        if (synced.gpsCount > 0) syncParts.push(`${synced.gpsCount} GPS`);
+        if (synced.anchorCount > 0) syncParts.push(`${synced.anchorCount} Offset`);
+        if (synced.clockCount > 0) syncParts.push(`${synced.clockCount} Clock`);
+        const syncNote = syncedTotal > 0 ? `${syncParts.join(' + ')} synced` : '0.0s';
 
         // Auto-link Lead .GPX / .FIT / .FITT filename to Peloton Roster (e.g. Balo.gpx -> Balo)
         const extractedLead = extractRiderNameFromFitFilename(file.name);
@@ -2921,12 +2969,19 @@ export default function App() {
     if (localTimeline < 0.4 || p.timelineDurationSec - localTimeline < 0.4) return;
 
     const splitSourceSec = p.clip.trimStartSec + localTimeline * p.clip.speedMultiplier;
+    const splitSourceDelta = Math.max(0, splitSourceSec - p.clip.trimStartSec);
+    const maxRideSec = Math.max(1, rideRef.current.summary.durationSec);
+    const leftRideStart = Number(Math.max(0, Math.min(maxRideSec, p.rideStartSec)).toFixed(2));
+    const rightRideStart = Number(
+      Math.max(0, Math.min(maxRideSec, p.rideStartSec + splitSourceDelta)).toFixed(2)
+    );
     const hasExplicitPlacement =
       p.clip.timelineStartSec !== undefined ||
       project.clips.some((c) => typeof c.timelineStartSec === 'number');
     const leftClip: VideoClip = {
       ...p.clip,
       trimEndSec: splitSourceSec,
+      rideStartSec: leftRideStart,
       ...(hasExplicitPlacement ? { timelineStartSec: Number(p.timelineStartSec.toFixed(3)) } : {}),
     };
     const rightClip: VideoClip = {
@@ -2934,6 +2989,7 @@ export default function App() {
       id: `${p.clip.id}-part-${Date.now().toString(36).slice(-4)}`,
       name: `${p.clip.name} (Cut)`,
       trimStartSec: splitSourceSec,
+      rideStartSec: rightRideStart,
       ...(hasExplicitPlacement
         ? { timelineStartSec: Number((p.timelineStartSec + localTimeline).toFixed(3)) }
         : {}),
@@ -2958,7 +3014,7 @@ export default function App() {
       return { ...prev, clips: next };
     });
     setSelection({ kind: 'clip', id: rightClip.id });
-    notify('Sliced clip! Selected cut piece — press Ctrl+C to copy and Ctrl+V to paste.');
+    notify('Sliced clip with locked .FIT sync! Press Ctrl+C to copy and Ctrl+V to paste.');
   };
 
   const handleTrimClip = (
@@ -2967,20 +3023,27 @@ export default function App() {
     trimEndSec: number,
     timelineStartSec?: number
   ) => {
+    const maxRideSec = Math.max(1, rideRef.current.summary.durationSec);
     setProject((prev) => ({
       ...prev,
-      clips: prev.clips.map((c) =>
-        c.id === clipId
-          ? {
-              ...c,
-              trimStartSec,
-              trimEndSec,
-              ...(typeof timelineStartSec === 'number'
-                ? { timelineStartSec: Number(Math.max(0, timelineStartSec).toFixed(3)) }
-                : {}),
-            }
-          : c
-      ),
+      clips: prev.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        // Preserve frame-accurate FIT telemetry lock whenever trimming the left edge (trimStartSec)
+        const trimDelta = trimStartSec - c.trimStartSec;
+        const nextRideStart =
+          typeof c.rideStartSec === 'number' && Number.isFinite(c.rideStartSec) && Math.abs(trimDelta) > 0.001
+            ? Number(Math.max(0, Math.min(maxRideSec, c.rideStartSec + trimDelta)).toFixed(2))
+            : c.rideStartSec;
+        return {
+          ...c,
+          trimStartSec,
+          trimEndSec,
+          ...(nextRideStart !== undefined ? { rideStartSec: nextRideStart } : {}),
+          ...(typeof timelineStartSec === 'number'
+            ? { timelineStartSec: Number(Math.max(0, timelineStartSec).toFixed(3)) }
+            : {}),
+        };
+      }),
     }));
   };
 
@@ -3396,18 +3459,29 @@ export default function App() {
     trimEndSec: number,
     rideStartSec?: number
   ) => {
+    const maxRideSec = Math.max(1, rideRef.current.summary.durationSec);
     setProject((prev) => ({
       ...prev,
-      clips: prev.clips.map((c) =>
-        c.id === clipId
-          ? {
-              ...c,
-              trimStartSec,
-              trimEndSec,
-              ...(typeof rideStartSec === 'number' ? { rideStartSec } : {}),
-            }
-          : c
-      ),
+      clips: prev.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        let nextRideStart = rideStartSec;
+        if (
+          typeof nextRideStart !== 'number' &&
+          typeof c.rideStartSec === 'number' &&
+          Number.isFinite(c.rideStartSec)
+        ) {
+          const trimDelta = trimStartSec - c.trimStartSec;
+          nextRideStart = Number(
+            Math.max(0, Math.min(maxRideSec, c.rideStartSec + trimDelta)).toFixed(2)
+          );
+        }
+        return {
+          ...c,
+          trimStartSec,
+          trimEndSec,
+          ...(typeof nextRideStart === 'number' ? { rideStartSec: nextRideStart } : {}),
+        };
+      }),
     }));
   };
 
@@ -4589,21 +4663,40 @@ export default function App() {
     }));
   };
 
-  const handleJumpToIntroSlate = () => {
+  const handleJumpToIntroSlate = (
+    mode: 'edit' | 'play' | 'act1' | 'act2' | 'act3' = 'play'
+  ) => {
+    const dur = Math.max(2, project.introSlate?.durationSec || 7);
     if (!project.introSlate?.enabled) {
       handleUpdateIntroSlate({ enabled: true });
     }
+    setSelection({ kind: 'intro' });
     if (introAudioHandleRef.current) {
       introAudioHandleRef.current.stop();
       introAudioHandleRef.current = null;
     }
-    const ctx = ensureAudioGraph();
-    if (ctx && ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+
+    if (mode === 'play') {
+      const ctx = ensureAudioGraph();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      setPlayheadSec(0);
+      setIsPlaying(true);
+      notify('Playing Intro Card with 72T Freewheel & Drop Beat!');
+      return;
     }
-    setPlayheadSec(0);
-    setIsPlaying(true);
-    notify('Playing Velong Community Intro with 72T Freewheel & Drop Beat!');
+
+    setIsPlaying(false);
+    const targetFrac = mode === 'act1' ? 0.16 : mode === 'act3' ? 0.78 : 0.46;
+    setPlayheadSec(Number((dur * targetFrac).toFixed(2)));
+    notify(
+      mode === 'act1'
+        ? 'Previewing Intro Act 1 · Freewheel Spin-Up'
+        : mode === 'act3'
+        ? 'Previewing Intro Act 3 · Peloton Roster'
+        : 'Editing Intro Card (live preview on stage).'
+    );
   };
 
   const handleAddGroupRider = () => {
@@ -4920,7 +5013,7 @@ export default function App() {
               ? Number(data.durationSec.toFixed(2))
               : b.durationSec;
           const rankSrc = (s?: VideoClip['creationSource']) =>
-            s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
+            s === 'gpmf-gpsu' ? 4 : s === 'quicktime-iso' ? 3 : s === 'mvhd' ? 2 : s === 'file-mtime' ? 1 : 0;
           const shouldUpgradeClock =
             typeof data.creationEpochMs === 'number' &&
             (b.creationEpochMs === undefined ||
@@ -4976,7 +5069,7 @@ export default function App() {
       };
       setMediaBin((prev) => [placeholderItem, ...prev]);
 
-      // Extract QuickTime ISO date + GPS metadata immediately for FIT & Map sync
+      // Extract GoPro GPMF + QuickTime ISO date + GPS metadata immediately for FIT & Map sync
       void readVideoSyncMetadata(file, 15).then((syncMeta) => {
         setMediaBin((prev) =>
           prev.map((b) =>
@@ -4987,6 +5080,7 @@ export default function App() {
                   creationSource: syncMeta.creationSource,
                   gpsLat: syncMeta.gpsLat,
                   gpsLon: syncMeta.gpsLon,
+                  gpsTrack: syncMeta.gpsTrack ?? b.gpsTrack,
                 }
               : b
           )
@@ -5054,7 +5148,9 @@ export default function App() {
         creationSource: item.creationSource,
         gpsLat: item.gpsLat,
         gpsLon: item.gpsLon,
+        gpsTrack: item.gpsTrack,
         trimStartSec: trimStart,
+        sourceDurationSec: item.durationSec,
       },
       ride
     );
@@ -5070,8 +5166,11 @@ export default function App() {
       creationSource: item.creationSource,
       gpsLat: item.gpsLat,
       gpsLon: item.gpsLon,
+      gpsTrack: item.gpsTrack,
       rideStartSec: matched.matched ? matched.rideStartSec : undefined,
       syncSource: matched.matched ? matched.syncSource : undefined,
+      syncDetail: matched.matched ? matched.detail : undefined,
+      gpsErrorM: matched.gpsErrorM,
       sourceDurationSec: item.durationSec,
       trimStartSec: Number(trimStart.toFixed(2)),
       trimEndSec: Number(trimEnd.toFixed(2)),
@@ -5085,12 +5184,13 @@ export default function App() {
 
     const hasOnlyDemo =
       item.sourceType === 'file' && project.clips.every((c) => c.sourceType === 'demo');
+    const liveRide = rideRef.current;
 
     setProject((prev) => {
+      let nextClips: VideoClip[];
       if (hasOnlyDemo && prev.clips.every((c) => c.sourceType === 'demo')) {
-        return { ...prev, clips: [newClip] };
-      }
-      if (mode === 'insert-at-playhead') {
+        nextClips = [newClip];
+      } else if (mode === 'insert-at-playhead') {
         const curPlacements = computeTimelinePlacements(prev.clips).placements;
         const headIdx = curPlacements.findIndex(
           (p) =>
@@ -5104,11 +5204,17 @@ export default function App() {
               ? headIdx
               : headIdx + 1
             : prev.clips.length;
-        const updated = [...prev.clips];
-        updated.splice(insertIdx, 0, newClip);
-        return { ...prev, clips: updated };
+        nextClips = [...prev.clips];
+        nextClips.splice(insertIdx, 0, newClip);
+      } else {
+        nextClips = [...prev.clips, newClip];
       }
-      return { ...prev, clips: [...prev.clips, newClip] };
+
+      if (liveRide.sourceFormat !== 'DEMO' && nextClips.length > 1) {
+        const synced = syncAllClipsToRide(nextClips, liveRide, { preserveManual: true });
+        return { ...prev, clips: synced.clips, syncOffsetMs: 0 };
+      }
+      return { ...prev, clips: nextClips };
     });
 
     setSelection({ kind: 'clip', id: clipId });
@@ -6713,6 +6819,8 @@ export default function App() {
           onDeleteMusic={() => handleRemoveMusicTrack('primary')}
           onUpdateHud={updateHud}
           onResetWidgets={() => updateHud({ widgets: createDefaultWidgetOffsets() })}
+          onUpdateIntroSlate={handleUpdateIntroSlate}
+          onJumpToIntroSlate={handleJumpToIntroSlate}
           onUpdateMvrCard={handleUpdateMvrCard}
           onJumpToMvrCard={handleJumpToMvrCard}
           onUpdateOutroCard={handleUpdateOutroCard}
@@ -6985,14 +7093,16 @@ export default function App() {
             `Shifted all other clips by ${deltaSec > 0 ? '+' : ''}${deltaSec.toFixed(1)}s on the .FIT timeline.`
           );
         }}
-        onAutoSyncAll={handleAutoSyncByClock}
+        onAutoSyncAll={(opts) => void handleAutoSyncByClock(opts)}
+        onAnchorSyncFromClip={handleAnchorSyncFromClip}
+        onSortClipsByRideTime={handleSortClipsByRideTime}
         onImportTelemetryFile={(file) => void handleImportTelemetry(file, false)}
         onJumpMainPlayheadToClip={(clipId) => {
           const pl = computeTimelinePlacements(project.clips).placements.find(
             (p) => p.clip.id === clipId
           );
           if (pl) {
-            setPlayheadSec(pl.timelineStartSec + 0.05);
+            setPlayheadSec(introDurationSec + pl.timelineStartSec + 0.05);
             setSelection({ kind: 'clip', id: clipId });
             setRideSyncStudioOpen(false);
           }

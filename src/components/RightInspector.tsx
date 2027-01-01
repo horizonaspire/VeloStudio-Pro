@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ClipboardPaste,
   Compass,
@@ -45,6 +45,7 @@ import type {
   GraphicOverlayItem,
   HudConfig,
   HudFadeRange,
+  IntroSlateConfig,
   MostValuableRiderConfig,
   OutroCardConfig,
   OverlayVideoClip,
@@ -71,6 +72,7 @@ export type SelectionTarget =
   | { kind: 'extraAudio'; id: string }
   | { kind: 'music' }
   | { kind: 'widget'; id: WidgetKey }
+  | { kind: 'intro' }
   | { kind: 'mvr' }
   | { kind: 'outro' }
   | null;
@@ -107,6 +109,8 @@ interface RightInspectorProps {
   onDeleteMusic?: () => void;
   onUpdateHud: (patch: Partial<HudConfig>) => void;
   onResetWidgets: () => void;
+  onUpdateIntroSlate: (patch: Partial<IntroSlateConfig>) => void;
+  onJumpToIntroSlate: (mode?: 'edit' | 'play' | 'act1' | 'act2' | 'act3') => void;
   onUpdateMvrCard: (patch: Partial<MostValuableRiderConfig>) => void;
   onJumpToMvrCard: () => void;
   onUpdateOutroCard: (patch: Partial<OutroCardConfig>) => void;
@@ -196,6 +200,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onDeleteMusic,
   onUpdateHud,
   onResetWidgets,
+  onUpdateIntroSlate,
+  onJumpToIntroSlate,
   onUpdateMvrCard,
   onJumpToMvrCard,
   onUpdateOutroCard,
@@ -220,7 +226,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onApplyTransitionToAll,
 }) => {
   const mvrPhotoInputRef = useRef<HTMLInputElement>(null);
+  const introBgInputRef = useRef<HTMLInputElement>(null);
   const clipFitInputRef = useRef<HTMLInputElement>(null);
+  const [newRosterRider, setNewRosterRider] = useState('');
 
   const selectedClip =
     selection?.kind === 'clip'
@@ -259,8 +267,32 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       : null;
   const selectedWidgetKey = selection?.kind === 'widget' ? selection.id : null;
   const isMusicSelected = selection?.kind === 'music';
+  const isIntroSelected = selection?.kind === 'intro';
   const isMvrSelected = selection?.kind === 'mvr';
   const isOutroSelected = selection?.kind === 'outro';
+
+  const introSlate: IntroSlateConfig = project.introSlate ?? {
+    enabled: true,
+    durationSec: 7,
+    rideTitle: ride.name.replace(/_/g, ' '),
+    dateLabel: 'SUNDAY FAST PACK · 06:15 ROLLOUT',
+    routeLabel: `${ride.summary.totalDistanceKm.toFixed(1)} KM · +${Math.round(ride.summary.totalElevationGainM)} M`,
+    weatherLabel: '24°C · CLEAR ROADS',
+    roster: ['LEAD RIDER'],
+    showFtSponsor: true,
+    style: 'velong-hype',
+    soundMode: 'freewheel-drop',
+    theme: 'velong',
+    brandName: 'VELONG COMMUNITY',
+    hypeTagline: '72T FREEWHEEL ENGAGED',
+    rosterTitle: 'STARTING PELOTON',
+    leadRiderBadge: 'LEAD',
+    footerText: '',
+    showRouteMap: true,
+    showRoster: true,
+    showVelongLogo: true,
+    backgroundImageUrl: null,
+  };
 
   const activeStyle =
     HUD_STYLES.find((s) => s.id === project.hud.styleId) ?? HUD_STYLES[0];
@@ -318,6 +350,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             reader.onload = () => {
               if (typeof reader.result === 'string') {
                 onUpdateMvrCard({ photoDataUrl: reader.result, enabled: true });
+              }
+            };
+            reader.readAsDataURL(f);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={introBgInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === 'string') {
+                onUpdateIntroSlate({ backgroundImageUrl: reader.result, enabled: true });
               }
             };
             reader.readAsDataURL(f);
@@ -388,6 +439,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               Main Music Track (A2)
             </>
           )}
+          {isIntroSelected && (
+            <>
+              <Play className="h-3.5 w-3.5 text-[#38BDF8]" />
+              Intro Card Editor
+            </>
+          )}
           {isMvrSelected && (
             <>
               <Trophy className="h-3.5 w-3.5 text-[#F59E0B]" />
@@ -408,6 +465,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             !selectedOverlayVideo &&
             !selectedExtraAudio &&
             !isMusicSelected &&
+            !isIntroSelected &&
             !isMvrSelected &&
             !isOutroSelected && (
               <>
@@ -740,6 +798,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               const syncBadge =
                 selectedClip.syncSource === 'gps'
                   ? { label: 'GPS Locked', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' }
+                  : selectedClip.syncSource === 'anchor'
+                  ? { label: 'Anchor Synced', cls: 'border-violet-500/40 bg-violet-500/15 text-violet-200' }
                   : selectedClip.syncSource === 'clock'
                   ? { label: 'Clock Synced', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' }
                   : selectedClip.syncSource === 'manual'
@@ -1445,6 +1505,409 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               className="flex w-full items-center justify-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
             >
               <Trash2 className="h-3.5 w-3.5" /> Delete Text Overlay
+            </button>
+          </div>
+        )}
+
+        {/* ============== INTRO CARD EDITOR ============== */}
+        {isIntroSelected && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-md border border-white/[0.08] bg-[#14171D] px-2.5 py-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">Show Opening Intro Card</div>
+                <div className="text-[10px] text-slate-500">Plays at 0.0s before ride footage</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={introSlate.enabled}
+                onChange={(e) => onUpdateIntroSlate({ enabled: e.target.checked })}
+                className="h-4 w-4 accent-[#38BDF8]"
+              />
+            </div>
+
+            {/* Live Phase Scrubbing Buttons (Act 1 / Act 2 / Act 3) */}
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-medium text-slate-400">
+                Preview Intro Moment on Stage
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => onJumpToIntroSlate('act1')}
+                  className="rounded border border-white/10 bg-[#14171D] py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-400/60 hover:text-white transition-colors"
+                >
+                  Act 1 · Spin-Up
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onJumpToIntroSlate('act2')}
+                  className="rounded border border-white/10 bg-[#14171D] py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-400/60 hover:text-white transition-colors"
+                >
+                  Act 2 · Title
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onJumpToIntroSlate('act3')}
+                  className="rounded border border-white/10 bg-[#14171D] py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-400/60 hover:text-white transition-colors"
+                >
+                  Act 3 · Roster
+                </button>
+              </div>
+            </div>
+
+            {/* Visual Style, Audio & Duration */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Visual Style</span>
+                <select
+                  value={introSlate.style ?? 'velong-hype'}
+                  onChange={(e) =>
+                    onUpdateIntroSlate({
+                      style: e.target.value as 'velong-hype' | 'peloton-classic',
+                    })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1.5 text-[11px] font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="velong-hype">Velong 72T Hype</option>
+                  <option value="peloton-classic">Classic Roll-Call</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Duration</span>
+                <select
+                  value={introSlate.durationSec}
+                  onChange={(e) =>
+                    onUpdateIntroSlate({ durationSec: parseFloat(e.target.value) })
+                  }
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1.5 font-mono-tabular text-[11px] text-slate-100 focus:border-sky-500 focus:outline-none"
+                >
+                  {[3, 4, 5, 6, 7, 8, 10, 12].map((s) => (
+                    <option key={s} value={s}>
+                      {s}s{s === 7 ? ' · Hit' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[10px] font-medium text-slate-400">Intro Sound FX</span>
+              <select
+                value={introSlate.soundMode ?? 'freewheel-drop'}
+                onChange={(e) =>
+                  onUpdateIntroSlate({
+                    soundMode: e.target.value as 'freewheel-drop' | 'freewheel-pure' | 'off',
+                  })
+                }
+                className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1.5 text-[11px] font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="freewheel-drop">72T Freewheel Buzz + Drop Beat</option>
+                <option value="freewheel-pure">Pure 72T Freewheel Hub</option>
+                <option value="off">Silent</option>
+              </select>
+            </label>
+
+            {/* Color Theme */}
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-medium text-slate-400">Color Theme</span>
+              <div className="grid grid-cols-5 gap-1 rounded border border-white/[0.08] bg-[#111317] p-0.5">
+                {(
+                  [
+                    { id: 'velong', lbl: 'Velong', cls: 'bg-[#E5731B] text-white' },
+                    { id: 'midnight', lbl: 'Blue', cls: 'bg-sky-500 text-slate-950' },
+                    { id: 'gold', lbl: 'Gold', cls: 'bg-amber-500 text-slate-950' },
+                    { id: 'crimson', lbl: 'Red', cls: 'bg-rose-500 text-white' },
+                    { id: 'emerald', lbl: 'Green', cls: 'bg-emerald-500 text-slate-950' },
+                  ] as const
+                ).map((th) => (
+                  <button
+                    key={th.id}
+                    type="button"
+                    onClick={() => onUpdateIntroSlate({ theme: th.id })}
+                    className={`rounded py-1 text-[10px] font-semibold transition-colors ${
+                      (introSlate.theme ?? 'velong') === th.id
+                        ? th.cls
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {th.lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Editable Headlines & Copy */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">Ride Title</span>
+                <input
+                  value={introSlate.rideTitle}
+                  onChange={(e) => onUpdateIntroSlate({ rideTitle: e.target.value })}
+                  placeholder={ride.name.replace(/_/g, ' ')}
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-xs font-semibold text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">
+                  Date / Top Kicker Line
+                </span>
+                <input
+                  value={introSlate.dateLabel}
+                  onChange={(e) => onUpdateIntroSlate({ dateLabel: e.target.value })}
+                  placeholder="SUNDAY FAST PACK · 06:15 ROLLOUT"
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="block space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400">Route Badge</span>
+                  <input
+                    value={introSlate.routeLabel}
+                    onChange={(e) => onUpdateIntroSlate({ routeLabel: e.target.value })}
+                    placeholder="Auto Distance & Gain"
+                    className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400">Weather / Stat</span>
+                  <input
+                    value={introSlate.weatherLabel}
+                    onChange={(e) => onUpdateIntroSlate({ weatherLabel: e.target.value })}
+                    placeholder="24°C · Clear"
+                    className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="block space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400">Club / Brand Name</span>
+                  <input
+                    value={introSlate.brandName ?? ''}
+                    onChange={(e) => onUpdateIntroSlate({ brandName: e.target.value })}
+                    placeholder="VELONG COMMUNITY"
+                    className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400">Spin-Up Tagline</span>
+                  <input
+                    value={introSlate.hypeTagline ?? ''}
+                    onChange={(e) => onUpdateIntroSlate({ hypeTagline: e.target.value })}
+                    placeholder="72T FREEWHEEL ENGAGED"
+                    className="w-full rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[10px] font-medium text-slate-400">
+                  Custom Footer Note (blank = auto distance &amp; gain)
+                </span>
+                <input
+                  value={introSlate.footerText ?? ''}
+                  onChange={(e) => onUpdateIntroSlate({ footerText: e.target.value })}
+                  placeholder="VELONG COMMUNITY · 100 KM"
+                  className="w-full rounded border border-white/10 bg-[#111317] px-2.5 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </label>
+            </div>
+
+            {/* Interactive Peloton Roster Roll-Call Editor */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-200">
+                  Peloton Roster ({introSlate.roster.length}/12)
+                </span>
+                <label className="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={introSlate.showRoster !== false}
+                    onChange={(e) => onUpdateIntroSlate({ showRoster: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-sky-500"
+                  />
+                  Show Roster
+                </label>
+              </div>
+
+              {introSlate.showRoster !== false && (
+                <>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      value={introSlate.rosterTitle ?? ''}
+                      onChange={(e) => onUpdateIntroSlate({ rosterTitle: e.target.value })}
+                      placeholder="STARTING PELOTON"
+                      title="Roster section header"
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[10.5px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <input
+                      value={introSlate.leadRiderBadge ?? ''}
+                      onChange={(e) => onUpdateIntroSlate({ leadRiderBadge: e.target.value })}
+                      placeholder="LEAD (Badge #1)"
+                      title="Badge shown on Rider #1 (leave blank for LEAD)"
+                      className="rounded border border-white/10 bg-[#111317] px-2 py-1 text-[10.5px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Quick Add Rider */}
+                  <div className="flex gap-1.5">
+                    <input
+                      value={newRosterRider}
+                      onChange={(e) => setNewRosterRider(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newRosterRider.trim()) {
+                          e.preventDefault();
+                          const additions = newRosterRider
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          onUpdateIntroSlate({
+                            roster: [...introSlate.roster, ...additions].slice(0, 12),
+                          });
+                          setNewRosterRider('');
+                        }
+                      }}
+                      placeholder="Add rider name (or comma list)..."
+                      className="flex-1 rounded border border-white/10 bg-[#111317] px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newRosterRider.trim() || introSlate.roster.length >= 12}
+                      onClick={() => {
+                        const additions = newRosterRider
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        if (additions.length === 0) return;
+                        onUpdateIntroSlate({
+                          roster: [...introSlate.roster, ...additions].slice(0, 12),
+                        });
+                        setNewRosterRider('');
+                      }}
+                      className="rounded border border-sky-500/50 bg-sky-500/20 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Rider List with Make Lead & Delete */}
+                  <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                    {introSlate.roster.map((rName, idx) => (
+                      <div
+                        key={`${idx}-${rName}`}
+                        className="flex items-center gap-1 rounded border border-white/[0.07] bg-[#14171D] px-2 py-1"
+                      >
+                        <span className="w-5 shrink-0 font-mono-tabular text-[10px] font-bold text-slate-500">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <input
+                          value={rName}
+                          onChange={(e) => {
+                            const next = [...introSlate.roster];
+                            next[idx] = e.target.value;
+                            onUpdateIntroSlate({ roster: next });
+                          }}
+                          className="min-w-0 flex-1 bg-transparent text-[11px] font-semibold text-slate-100 focus:outline-none"
+                        />
+                        {idx > 0 ? (
+                          <button
+                            type="button"
+                            title="Move to #1 (Lead Rider)"
+                            onClick={() => {
+                              const next = [...introSlate.roster];
+                              const [moved] = next.splice(idx, 1);
+                              next.unshift(moved);
+                              onUpdateIntroSlate({ roster: next });
+                            }}
+                            className="rounded px-1 py-0.5 text-[9px] font-semibold text-amber-300/80 hover:bg-amber-500/20 hover:text-amber-200"
+                          >
+                            Lead
+                          </button>
+                        ) : (
+                          <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                            #1
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          title="Remove rider"
+                          onClick={() =>
+                            onUpdateIntroSlate({
+                              roster: introSlate.roster.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="rounded p-0.5 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Visual Elements & Background Photo */}
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Animated GPS Route Map</span>
+                <input
+                  type="checkbox"
+                  checked={introSlate.showRouteMap !== false}
+                  onChange={(e) => onUpdateIntroSlate({ showRouteMap: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-sky-500"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Club Crest Logo</span>
+                <input
+                  type="checkbox"
+                  checked={introSlate.showVelongLogo !== false}
+                  onChange={(e) => onUpdateIntroSlate({ showVelongLogo: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-sky-500"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between text-xs text-slate-300">
+                <span>Powered by FT Sponsor Plate</span>
+                <input
+                  type="checkbox"
+                  checked={introSlate.showFtSponsor}
+                  onChange={(e) => onUpdateIntroSlate({ showFtSponsor: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#288FD4]"
+                />
+              </label>
+
+              <div className="flex items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => introBgInputRef.current?.click()}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded border border-white/15 bg-[#14171D] py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-400/50 hover:text-white transition-colors"
+                >
+                  <Upload className="h-3.5 w-3.5 text-sky-400" />
+                  {introSlate.backgroundImageUrl ? 'Change Background Photo' : 'Add Background Photo'}
+                </button>
+                {introSlate.backgroundImageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateIntroSlate({ backgroundImageUrl: null })}
+                    title="Remove background photo"
+                    className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onJumpToIntroSlate('play')}
+              className="flex w-full items-center justify-center gap-1.5 rounded bg-[#E5731B] py-2 text-xs font-semibold text-white hover:bg-[#D06212] transition-colors"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Play Intro Card + Freewheel Audio
             </button>
           </div>
         )}
@@ -2625,23 +3088,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           !selectedOverlayVideo &&
           !selectedExtraAudio &&
           !isMusicSelected &&
+          !isIntroSelected &&
           !isMvrSelected &&
           !isOutroSelected && (
           <div className="space-y-5">
-            {/* Quick End-Card Editors (MVR & Outro) */}
-            <section className="grid grid-cols-2 gap-1.5">
+            {/* Quick Sequence Card Editors (Intro, MVR & Outro) */}
+            <section className="grid grid-cols-3 gap-1.5">
+              <button
+                onClick={() => onJumpToIntroSlate('edit')}
+                className="flex items-center justify-center gap-1 rounded-md border border-sky-500/50 bg-sky-500/15 px-1.5 py-1.5 text-[10.5px] font-semibold text-sky-200 hover:bg-sky-600 hover:text-white transition-colors"
+              >
+                <Play className="h-3 w-3" />
+                Edit Intro
+              </button>
               <button
                 onClick={onJumpToMvrCard}
-                className="flex items-center justify-center gap-1.5 rounded-md border border-[#E5731B]/50 bg-[#E5731B]/15 px-2 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
+                className="flex items-center justify-center gap-1 rounded-md border border-[#E5731B]/50 bg-[#E5731B]/15 px-1.5 py-1.5 text-[10.5px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
               >
-                <Trophy className="h-3.5 w-3.5" />
-                Edit MVR Card
+                <Trophy className="h-3 w-3" />
+                Edit MVR
               </button>
               <button
                 onClick={onJumpToOutroCard}
-                className="flex items-center justify-center gap-1.5 rounded-md border border-emerald-500/50 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600 hover:text-white transition-colors"
+                className="flex items-center justify-center gap-1 rounded-md border border-emerald-500/50 bg-emerald-500/15 px-1.5 py-1.5 text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-600 hover:text-white transition-colors"
               >
-                <Sparkles className="h-3.5 w-3.5" />
+                <Sparkles className="h-3 w-3" />
                 Edit Outro
               </button>
             </section>

@@ -213,6 +213,7 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
       creationSource: syncMeta.creationSource,
       gpsLat: syncMeta.gpsLat,
       gpsLon: syncMeta.gpsLon,
+      gpsTrack: syncMeta.gpsTrack,
       needsTranscode: true,
       included: true,
       trimStartSec: 0,
@@ -283,6 +284,7 @@ async function probeVideoFile(file: File): Promise<WizardClipDraft> {
     creationSource: syncMeta.creationSource,
     gpsLat: syncMeta.gpsLat,
     gpsLon: syncMeta.gpsLon,
+    gpsTrack: syncMeta.gpsTrack,
     needsTranscode: probe.needsTranscode,
     included: true,
     trimStartSec: 0,
@@ -2267,6 +2269,8 @@ export const NewProjectWizardModal: React.FC<NewProjectWizardModalProps> = ({
                     const syncLabel =
                       clip.syncSource === 'gps'
                         ? 'GPS Route-Locked'
+                        : clip.syncSource === 'anchor'
+                        ? 'Offset-Synced'
                         : clip.syncSource === 'clock'
                         ? 'UTC Clock-Synced'
                         : clip.syncSource === 'peak'

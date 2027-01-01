@@ -130,7 +130,7 @@ interface LeftDockProps {
   detectingBeats?: boolean;
   onApplyBeatSync: (mode: 'snap-cuts' | 'speed-ramps') => void;
   onUpdateIntroSlate: (patch: Partial<IntroSlateConfig>) => void;
-  onJumpToIntroSlate: () => void;
+  onJumpToIntroSlate: (mode?: 'edit' | 'play' | 'act1' | 'act2' | 'act3') => void;
   onAddGroupRider: () => void;
   onUpdateGroupRider: (id: string, patch: Partial<GroupRiderEntry>) => void;
   onDeleteGroupRider: (id: string) => void;
@@ -2113,13 +2113,21 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                     <option value={10}>10s</option>
                   </select>
                 </div>
-                <button
-                  onClick={onJumpToIntroSlate}
-                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#E5731B]/70 bg-[#E5731B]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
-                >
-                  <Play className="h-3 w-3" />
-                  Play Velong Intro + Freewheel Audio
-                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => onJumpToIntroSlate('edit')}
+                    className="flex items-center justify-center gap-1 rounded border border-sky-500/50 bg-sky-500/15 px-2 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-600 hover:text-white transition-colors"
+                  >
+                    Edit Intro Card
+                  </button>
+                  <button
+                    onClick={() => onJumpToIntroSlate('play')}
+                    className="flex items-center justify-center gap-1 rounded border border-[#E5731B]/70 bg-[#E5731B]/20 px-2 py-1.5 text-[11px] font-semibold text-[#FDBA74] hover:bg-[#E5731B] hover:text-white transition-colors"
+                  >
+                    <Play className="h-3 w-3" />
+                    Play Intro
+                  </button>
+                </div>
               </div>
             </section>
           )}
